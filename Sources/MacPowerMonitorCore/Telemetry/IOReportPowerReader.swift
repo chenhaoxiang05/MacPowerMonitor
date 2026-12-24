@@ -77,6 +77,7 @@ internal final class IOReportPowerReader: @unchecked Sendable {
     private let hasThreePerfLevels: Bool
     private var initNotes: [String] = []
     private var lastValidSnapshot: IOReportPowerSnapshot?
+    private var energyModelHasCPUDetected = false
 
     init(hasThreePerfLevels: Bool = false) {
         self.hasThreePerfLevels = hasThreePerfLevels
@@ -108,7 +109,13 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         return Double(now - ts) / 1e9
     }
 
-    func sample() -> IOReportPowerSnapshot {
+    var hasEnergyModelCPU: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return energyModelHasCPUDetected
+    }
+
+    func sample(includePMPEnergy: Bool = true) -> IOReportPowerSnapshot {
         lock.lock()
         defer { lock.unlock() }
 
@@ -132,7 +139,21 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         }
 
         let emResult = sampleEnergyModelLocked(sym: sym)
-        let pmpResult = samplePMPEnergyLocked(sym: sym)
+        if emResult.hasCPU {
+            energyModelHasCPUDetected = true
+        }
+
+        let pmpResult: PMPEnergyResult
+        if includePMPEnergy && !emResult.hasCPU {
+            pmpResult = samplePMPEnergyLocked(sym: sym)
+        } else {
+            // Clear stale PMP baseline when skipping PMP in minimal mode so waking starts fresh
+            if !includePMPEnergy {
+                pmpEnergySub?.lastSample = nil
+                pmpEnergySub?.lastTimestampNs = 0
+            }
+            pmpResult = PMPEnergyResult()
+        }
 
         // If delta window was too short (e.g., < 20ms), return last valid snapshot if present
         if !emResult.didProduceDelta && !pmpResult.didProduceDelta, let cached = lastValidSnapshot {

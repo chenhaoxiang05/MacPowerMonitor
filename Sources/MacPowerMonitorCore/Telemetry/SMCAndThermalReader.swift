@@ -12,6 +12,7 @@ internal struct SMCAndThermalSnapshot: Sendable {
     let systemTotalPowerWatts: Double?   // PSTR
     let dcInPowerWatts: Double?          // PDTR / PD0R
     let socRailPowerWatts: Double?       // PPMR
+    let cpuRailPowerWatts: Double?       // PP0b (fast SMC CPU buck rail fallback)
     let dramPowerWatts: Double?          // PHPM
     let dcInVoltageV: Double?            // VD0R
     let dcInCurrentA: Double?            // ID0R
@@ -140,11 +141,24 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
     private let lock = NSLock()
     private var smcConn: io_connect_t = 0
     private var smcAvailable = false
-    private var keyCache: [String: CachedKeyMeta] = [:]
+    private var keyCache: [String: CachedKeyMeta?] = [:]
     private var activeTempSpecs: [TempSensorSpec] = []
+    private var coreTempSpecs: [TempSensorSpec] = []
     private var totalDiscoveredTempSensors: Int = 0
     private var fanCount: Int = 0
+    private var socPowerRailDetected = false
     private var initNotes: [String] = []
+
+    private static let typeFlt  = fourCC("flt ")
+    private static let typeSp78 = fourCC("sp78")
+    private static let typeFpe2 = fourCC("fpe2")
+    private static let typeUi8  = fourCC("ui8 ")
+    private static let typeUi16 = fourCC("ui16")
+    private static let typeUi32 = fourCC("ui32")
+    private static let typeSi16 = fourCC("si16")
+    private static let typeSi32 = fourCC("si32")
+    private static let typeIoft = fourCC("ioft")
+    private static let typeFlag = fourCC("flag")
 
     // IOHID fallback symbols
     private typealias FnHIDCreate = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>?
@@ -170,6 +184,112 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         }
     }
 
+    var hasSocPowerRail: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return socPowerRailDetected
+    }
+
+    /// Minimal background read: ONLY the cached power/electrical rail keys + thermalState.
+    /// Skips all 25 temperature sensors, IOHID fallback, and fan reads for ~1ms execution.
+    func readPowerRailsOnly() -> SMCAndThermalSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let thermalState = ThermalStateLevel(processInfoState: ProcessInfo.processInfo.thermalState)
+        let rails = readPowerRailsLocked()
+
+        return SMCAndThermalSnapshot(
+            smcAvailable: smcAvailable,
+            smcSensorCount: totalDiscoveredTempSensors,
+            thermalState: thermalState,
+            temperatures: [],
+            fans: [],
+            systemTotalPowerWatts: rails.pstr,
+            dcInPowerWatts: rails.pdtr,
+            socRailPowerWatts: rails.ppmr,
+            cpuRailPowerWatts: rails.pp0b,
+            dramPowerWatts: rails.phpm,
+            dcInVoltageV: rails.vd0r,
+            dcInCurrentA: rails.id0r,
+            notes: initNotes
+        )
+    }
+
+    /// Lightweight popover read: power rails + up to 3 core SoC/CPU/GPU temperature sensors + thermalState.
+    /// Skips full 25-sensor sweep, IOHID fallback, and fan queries.
+    func readPowerRailsAndCoreTemps() -> SMCAndThermalSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let thermalState = ThermalStateLevel(processInfoState: ProcessInfo.processInfo.thermalState)
+        let rails = readPowerRailsLocked()
+        var temperatures: [SensorReading] = []
+        temperatures.reserveCapacity(coreTempSpecs.count)
+
+        if smcAvailable && smcConn != 0 {
+            for spec in coreTempSpecs {
+                if let temp = readDoubleLocked(spec.key), temp.isFinite, temp >= 5.0, temp <= 120.0 {
+                    temperatures.append(SensorReading(
+                        id: "smc-\(spec.key)",
+                        name: spec.label,
+                        category: spec.category,
+                        valueCelsius: temp
+                    ))
+                }
+            }
+        }
+
+        return SMCAndThermalSnapshot(
+            smcAvailable: smcAvailable,
+            smcSensorCount: max(totalDiscoveredTempSensors, temperatures.count),
+            thermalState: thermalState,
+            temperatures: temperatures,
+            fans: [],
+            systemTotalPowerWatts: rails.pstr,
+            dcInPowerWatts: rails.pdtr,
+            socRailPowerWatts: rails.ppmr,
+            cpuRailPowerWatts: rails.pp0b,
+            dramPowerWatts: rails.phpm,
+            dcInVoltageV: rails.vd0r,
+            dcInCurrentA: rails.id0r,
+            notes: initNotes
+        )
+    }
+
+    private struct PowerRails {
+        var pstr: Double?
+        var pdtr: Double?
+        var ppmr: Double?
+        var pp0b: Double?
+        var phpm: Double?
+        var vd0r: Double?
+        var id0r: Double?
+    }
+
+    private func readPowerRailsLocked() -> PowerRails {
+        var rails = PowerRails()
+        guard smcAvailable && smcConn != 0 else { return rails }
+
+        rails.pstr = readValidPowerLocked("PSTR", minW: 0.2, maxW: 600.0)
+        // Only query PDTR/PD0R DC-in fallback when PSTR is unavailable (saves an SMC ioctl every tick)
+        if rails.pstr == nil {
+            rails.pdtr = readValidPowerLocked("PDTR", minW: 0.2, maxW: 600.0)
+                ?? readValidPowerLocked("PD0R", minW: 0.2, maxW: 600.0)
+        }
+        rails.ppmr = readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0)
+        rails.pp0b = readValidPowerLocked("PP0b", minW: 0.01, maxW: 300.0)
+        rails.phpm = readValidPowerLocked("PHPM", minW: 0.05, maxW: 60.0)
+
+        if let v = readDoubleLocked("VD0R"), v.isFinite, v > 1.0, v < 60.0 {
+            rails.vd0r = v
+        }
+        if let a = readDoubleLocked("ID0R"), a.isFinite, a >= 0.0, a < 40.0 {
+            rails.id0r = a
+        }
+        return rails
+    }
+
     func read() -> SMCAndThermalSnapshot {
         lock.lock()
         defer { lock.unlock() }
@@ -179,28 +299,9 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         var fans: [FanReading] = []
         var notes = initNotes
 
-        var pstr: Double?
-        var pdtr: Double?
-        var ppmr: Double?
-        var phpm: Double?
-        var vd0r: Double?
-        var id0r: Double?
+        let rails = readPowerRailsLocked()
 
         if smcAvailable && smcConn != 0 {
-            // Read live power & electrical rails
-            pstr = readValidPowerLocked("PSTR", minW: 0.2, maxW: 600.0)
-            pdtr = readValidPowerLocked("PDTR", minW: 0.2, maxW: 600.0)
-                ?? readValidPowerLocked("PD0R", minW: 0.2, maxW: 600.0)
-            ppmr = readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0)
-            phpm = readValidPowerLocked("PHPM", minW: 0.05, maxW: 60.0)
-
-            if let v = readDoubleLocked("VD0R"), v.isFinite, v > 1.0, v < 60.0 {
-                vd0r = v
-            }
-            if let a = readDoubleLocked("ID0R"), a.isFinite, a >= 0.0, a < 40.0 {
-                id0r = a
-            }
-
             // Read fans
             let currentFanCount = min(max(Int(readDoubleLocked("FNum") ?? Double(fanCount)), 0), 4)
             for idx in 0..<currentFanCount {
@@ -259,12 +360,13 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             thermalState: thermalState,
             temperatures: temperatures,
             fans: fans,
-            systemTotalPowerWatts: pstr,
-            dcInPowerWatts: pdtr,
-            socRailPowerWatts: ppmr,
-            dramPowerWatts: phpm,
-            dcInVoltageV: vd0r,
-            dcInCurrentA: id0r,
+            systemTotalPowerWatts: rails.pstr,
+            dcInPowerWatts: rails.pdtr,
+            socRailPowerWatts: rails.ppmr,
+            cpuRailPowerWatts: rails.pp0b,
+            dramPowerWatts: rails.phpm,
+            dcInVoltageV: rails.vd0r,
+            dcInCurrentA: rails.id0r,
             notes: notes
         )
     }
@@ -294,9 +396,10 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         self.smcAvailable = true
 
         // Pre-cache key metadata for power & fan keys
-        for key in ["PSTR", "PDTR", "PD0R", "PPMR", "PHPM", "VD0R", "ID0R", "FNum"] {
+        for key in ["PSTR", "PDTR", "PD0R", "PPMR", "PP0b", "PHPM", "VD0R", "ID0R", "FNum"] {
             _ = resolveKeyMetaLocked(key)
         }
+        socPowerRailDetected = (readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0) != nil)
         if let fnum = readDoubleLocked("FNum"), fnum.isFinite, fnum >= 0, fnum <= 4 {
             fanCount = Int(fnum)
             for idx in 0..<fanCount {
@@ -370,6 +473,19 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             }
         }
         self.activeTempSpecs = trimmed
+
+        // Select up to 3 core sensors (CPU / GPU / SoC) for fast popover mode
+        var coreSelection: [TempSensorSpec] = []
+        for targetCat in [SensorCategory.cpu, .gpu, .soc] {
+            if let match = trimmed.first(where: { $0.category == targetCat }) {
+                coreSelection.append(match)
+            }
+        }
+        if coreSelection.isEmpty {
+            coreSelection = Array(trimmed.prefix(3))
+        }
+        self.coreTempSpecs = coreSelection
+
         initNotes.append("AppleSMC 免提权就绪 (共 \(totalDiscoveredTempSensors) 路温度传感, \(fanCount) 路风扇)")
     }
 
@@ -392,6 +508,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
               output.result == 0,
               output.keyInfo.dataSize > 0,
               output.keyInfo.dataSize <= 32 else {
+            keyCache[key] = .some(nil)
             return nil
         }
         let meta = CachedKeyMeta(
@@ -414,8 +531,9 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             return nil
         }
         let count = Int(min(meta.dataSize, 32))
-        let bytes: [UInt8] = withUnsafeBytes(of: output.bytes) { Array($0.prefix(count)) }
-        return Self.decodeNumeric(dataType: meta.dataType, bytes: bytes)
+        return withUnsafeBytes(of: output.bytes) { rawBuf in
+            Self.decodeNumeric(dataType: meta.dataType, buffer: rawBuf, count: count)
+        }
     }
 
     private func readValidPowerLocked(_ key: String, minW: Double, maxW: Double) -> Double? {
@@ -425,35 +543,32 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         return val
     }
 
-    private static func decodeNumeric(dataType: UInt32, bytes: [UInt8]) -> Double? {
-        let typeStr = fromFourCC(dataType)
-        switch typeStr {
-        case "flt " where bytes.count >= 4:
-            let val = bytes.withUnsafeBytes { $0.loadUnaligned(as: Float.self) }
-            return Double(val)
-        case "sp78" where bytes.count >= 2:
-            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+    private static func decodeNumeric(dataType: UInt32, buffer: UnsafeRawBufferPointer, count: Int) -> Double? {
+        switch dataType {
+        case typeFlt where count >= 4:
+            return Double(buffer.loadUnaligned(as: Float.self))
+        case typeSp78 where count >= 2:
+            let raw = Int16(bitPattern: (UInt16(buffer[0]) << 8) | UInt16(buffer[1]))
             return Double(raw) / 256.0
-        case "fpe2" where bytes.count >= 2:
-            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+        case typeFpe2 where count >= 2:
+            let raw = (UInt16(buffer[0]) << 8) | UInt16(buffer[1])
             return Double(raw) / 4.0
-        case "ui8 " where bytes.count >= 1:
-            return Double(bytes[0])
-        case "ui16" where bytes.count >= 2:
-            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-        case "ui32" where bytes.count >= 4:
-            let raw = (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
+        case typeUi8 where count >= 1:
+            return Double(buffer[0])
+        case typeUi16 where count >= 2:
+            return Double((UInt16(buffer[0]) << 8) | UInt16(buffer[1]))
+        case typeUi32 where count >= 4:
+            let raw = (UInt32(buffer[0]) << 24) | (UInt32(buffer[1]) << 16) | (UInt32(buffer[2]) << 8) | UInt32(buffer[3])
             return Double(raw)
-        case "si16" where bytes.count >= 2:
-            return Double(Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1])))
-        case "si32" where bytes.count >= 4:
-            let raw = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-            return Double(raw)
-        case "ioft" where bytes.count >= 8:
-            let raw = bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        case typeSi16 where count >= 2:
+            return Double(Int16(bitPattern: (UInt16(buffer[0]) << 8) | UInt16(buffer[1])))
+        case typeSi32 where count >= 4:
+            return Double(buffer.loadUnaligned(as: Int32.self))
+        case typeIoft where count >= 8:
+            let raw = buffer.loadUnaligned(as: UInt64.self)
             return Double(raw) / 65536.0
-        case "flag" where bytes.count >= 1:
-            return Double(bytes[0])
+        case typeFlag where count >= 1:
+            return Double(buffer[0])
         default:
             return nil
         }

@@ -7,13 +7,13 @@ public enum ExportService {
         public let exportedAt: Date
         public let hardwareProfile: HardwareProfile
         public let sessionStats: SessionStats
-        public let samples: [PowerSample]
+        public let samples: [PowerHistoryPoint]
 
         public init(
             exportedAt: Date = Date(),
             hardwareProfile: HardwareProfile,
             sessionStats: SessionStats,
-            samples: [PowerSample]
+            samples: [PowerHistoryPoint]
         ) {
             self.exportedAt = exportedAt
             self.hardwareProfile = hardwareProfile
@@ -22,7 +22,7 @@ public enum ExportService {
         }
     }
 
-    public static func generateCSV(samples: [PowerSample]) -> String {
+    public static func generateCSV(samples: [PowerHistoryPoint]) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
@@ -41,53 +41,46 @@ public enum ExportService {
             "system_current_a",
             "cpu_usage_pct",
             "gpu_usage_pct",
-            "gpu_renderer_pct",
-            "gpu_tiler_pct",
             "gpu_memory_mb",
             "thermal_state",
-            "peak_temp_c",
-            "avg_soc_temp_c",
+            "max_temp_c",
+            "avg_temp_c",
             "is_desktop_mac",
             "external_connected",
             "is_charging",
             "battery_pct",
-            "top_process",
-            "top_process_w"
+            "battery_power_w"
         ].joined(separator: ",")
 
         var lines: [String] = []
         lines.reserveCapacity(samples.count + 1)
         lines.append(header)
 
-        for sample in samples {
-            let topProcess = sample.topProcesses.first
+        for point in samples {
             let fields: [String] = [
-                csvEscape(formatter.string(from: sample.timestamp)),
-                formatDecimal(sample.totalSystemWatts, digits: 3),
-                formatDecimal(sample.socPackageWatts, digits: 3),
-                formatDecimal(sample.cpuWatts, digits: 3),
-                formatDecimal(sample.gpuWatts, digits: 3),
-                formatDecimal(sample.aneWatts, digits: 3),
-                formatDecimal(sample.dramWatts, digits: 3),
-                formatDecimal(sample.otherSocWatts, digits: 3),
-                formatOptionalDecimal(sample.wallEstimateWatts, digits: 3),
-                formatOptionalDecimal(sample.adapterLossWatts, digits: 3),
-                formatOptionalDecimal(sample.systemVoltageV, digits: 3),
-                formatOptionalDecimal(sample.systemCurrentA, digits: 3),
-                formatDecimal(sample.cpuUsagePercent, digits: 1),
-                formatDecimal(sample.gpuUsagePercent, digits: 1),
-                formatDecimal(sample.gpuRendererPercent, digits: 1),
-                formatDecimal(sample.gpuTilerPercent, digits: 1),
-                formatDecimal(sample.gpuMemoryUsedMB, digits: 1),
-                csvEscape(sample.thermalState.rawValue),
-                formatOptionalDecimal(sample.peakTemperatureCelsius, digits: 1),
-                formatOptionalDecimal(sample.averageSocTemperatureCelsius, digits: 1),
-                sample.powerSource.isDesktopMac ? "true" : "false",
-                sample.powerSource.externalConnected ? "true" : "false",
-                sample.powerSource.isCharging ? "true" : "false",
-                formatOptionalDecimal(sample.powerSource.batteryPercent, digits: 1),
-                csvEscape(topProcess?.name ?? ""),
-                formatOptionalDecimal(topProcess?.estimatedWatts, digits: 3)
+                csvEscape(formatter.string(from: point.timestamp)),
+                formatDecimal(point.totalSystemWatts, digits: 3),
+                formatDecimal(point.socPackageWatts, digits: 3),
+                formatDecimal(point.cpuWatts, digits: 3),
+                formatDecimal(point.gpuWatts, digits: 3),
+                formatDecimal(point.aneWatts, digits: 3),
+                formatDecimal(point.dramWatts, digits: 3),
+                formatDecimal(point.otherSocWatts, digits: 3),
+                formatDecimal(point.wallEstimateWatts, digits: 3),
+                formatDecimal(point.adapterLossWatts, digits: 3),
+                formatDecimal(point.systemVoltageV, digits: 3),
+                formatDecimal(point.systemCurrentA, digits: 3),
+                formatDecimal(point.cpuUsagePercent, digits: 1),
+                formatDecimal(point.gpuUsagePercent, digits: 1),
+                formatDecimal(point.gpuMemoryUsedMB, digits: 1),
+                csvEscape(point.thermalState.rawValue),
+                formatOptionalDecimal(point.maxTemperatureC, digits: 1),
+                formatOptionalDecimal(point.averageTemperatureC, digits: 1),
+                point.isDesktopMac ? "true" : "false",
+                point.externalConnected ? "true" : "false",
+                point.isCharging ? "true" : "false",
+                formatOptionalDecimal(point.batteryPercent, digits: 1),
+                formatOptionalDecimal(point.batteryPowerWatts, digits: 3)
             ]
             lines.append(fields.joined(separator: ","))
         }
@@ -95,8 +88,12 @@ public enum ExportService {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    public static func generateCSV(fullSamples: [PowerSample]) -> String {
+        generateCSV(samples: fullSamples.map { $0.toHistoryPoint() })
+    }
+
     public static func generateJSON(
-        samples: [PowerSample],
+        samples: [PowerHistoryPoint],
         hardwareProfile: HardwareProfile,
         sessionStats: SessionStats
     ) throws -> Data {
@@ -112,8 +109,20 @@ public enum ExportService {
         return try encoder.encode(payload)
     }
 
+    public static func generateJSON(
+        fullSamples: [PowerSample],
+        hardwareProfile: HardwareProfile,
+        sessionStats: SessionStats
+    ) throws -> Data {
+        try generateJSON(
+            samples: fullSamples.map { $0.toHistoryPoint() },
+            hardwareProfile: hardwareProfile,
+            sessionStats: sessionStats
+        )
+    }
+
     @MainActor
-    public static func saveCSVWithPanel(samples: [PowerSample]) throws -> URL? {
+    public static func saveCSVWithPanel(samples: [PowerHistoryPoint]) throws -> URL? {
         let panel = NSSavePanel()
         panel.title = "导出功耗记录 (CSV)"
         panel.prompt = "导出"
@@ -132,7 +141,7 @@ public enum ExportService {
 
     @MainActor
     public static func saveJSONWithPanel(
-        samples: [PowerSample],
+        samples: [PowerHistoryPoint],
         hardwareProfile: HardwareProfile,
         sessionStats: SessionStats
     ) throws -> URL? {

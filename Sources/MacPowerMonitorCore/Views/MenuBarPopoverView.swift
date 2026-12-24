@@ -14,7 +14,7 @@ public struct MenuBarPopoverView: View {
         store.currentSample
     }
 
-    private var recentSamples: [PowerSample] {
+    private var recentPoints: [PowerHistoryPoint] {
         store.samples(in: .oneMinute)
     }
 
@@ -50,6 +50,12 @@ public struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 320)
+        .onAppear {
+            store.setPopoverVisible(true)
+        }
+        .onDisappear {
+            store.setPopoverVisible(false)
+        }
     }
 
     // MARK: - Header
@@ -146,8 +152,8 @@ public struct MenuBarPopoverView: View {
     // MARK: - Mini 60s Sparkline
 
     private var sparklineSection: some View {
-        let samples = recentSamples
-        let maxW = max(samples.map(\.totalSystemWatts).max() ?? 10.0, 5.0) * 1.15
+        let points = recentPoints
+        let maxW = max(points.map(\.totalSystemWatts).max() ?? 10.0, 5.0) * 1.15
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -155,9 +161,9 @@ public struct MenuBarPopoverView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !samples.isEmpty {
-                    let peak = samples.map(\.totalSystemWatts).max() ?? 0
-                    let avg = samples.reduce(0.0) { $0 + $1.totalSystemWatts } / Double(samples.count)
+                if !points.isEmpty {
+                    let peak = points.map(\.totalSystemWatts).max() ?? 0
+                    let avg = points.reduce(0.0) { $0 + $1.totalSystemWatts } / Double(points.count)
                     Text("均 \(PowerFormatting.watts(avg, decimals: 1)) · 峰 \(PowerFormatting.watts(peak, decimals: 1))")
                         .font(.system(size: 10.5))
                         .monospacedDigit()
@@ -165,7 +171,7 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
-            if samples.count < 2 {
+            if points.count < 2 {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 13))
@@ -181,11 +187,11 @@ public struct MenuBarPopoverView: View {
                         .fill(PowerPalette.subtleFill)
                 )
             } else {
-                Chart(samples) { sample in
+                Chart(points) { point in
                     AreaMark(
-                        x: .value("时间", sample.timestamp),
+                        x: .value("时间", point.timestamp),
                         yStart: .value("零", 0),
-                        yEnd: .value("整机", max(0, sample.totalSystemWatts))
+                        yEnd: .value("整机", max(0, point.totalSystemWatts))
                     )
                     .interpolationMethod(.monotone)
                     .foregroundStyle(
@@ -200,16 +206,16 @@ public struct MenuBarPopoverView: View {
                     )
 
                     LineMark(
-                        x: .value("时间", sample.timestamp),
-                        y: .value("整机", max(0, sample.totalSystemWatts))
+                        x: .value("时间", point.timestamp),
+                        y: .value("整机", max(0, point.totalSystemWatts))
                     )
                     .interpolationMethod(.monotone)
                     .foregroundStyle(PowerPalette.systemTotal)
                     .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
 
                     LineMark(
-                        x: .value("时间", sample.timestamp),
-                        y: .value("SoC", max(0, sample.socPackageWatts)),
+                        x: .value("时间", point.timestamp),
+                        y: .value("SoC", max(0, point.socPackageWatts)),
                         series: .value("系列", "SoC")
                     )
                     .interpolationMethod(.monotone)

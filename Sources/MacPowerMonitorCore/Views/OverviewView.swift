@@ -30,13 +30,13 @@ private enum PowerChartSeries: String, CaseIterable, Identifiable {
         }
     }
 
-    func value(in sample: PowerSample) -> Double {
+    func value(in point: PowerHistoryPoint) -> Double {
         switch self {
-        case .total: return max(0, sample.totalSystemWatts)
-        case .cpu: return max(0, sample.cpuWatts)
-        case .gpu: return max(0, sample.gpuWatts)
-        case .ane: return max(0, sample.aneWatts)
-        case .dram: return max(0, sample.dramWatts)
+        case .total: return max(0, point.totalSystemWatts)
+        case .cpu: return max(0, point.cpuWatts)
+        case .gpu: return max(0, point.gpuWatts)
+        case .ane: return max(0, point.aneWatts)
+        case .dram: return max(0, point.dramWatts)
         }
     }
 }
@@ -46,22 +46,22 @@ struct OverviewView: View {
     @ObservedObject var store: PowerMonitorStore
 
     @State private var visibleSeries: Set<PowerChartSeries> = Set(PowerChartSeries.allCases)
-    @State private var hoveredSampleID: UUID?
+    @State private var hoveredPointID: Date?
 
     private var currentSample: PowerSample? {
         store.currentSample
     }
 
-    private var windowSamples: [PowerSample] {
+    private var windowPoints: [PowerHistoryPoint] {
         store.samples(in: store.chartTimeWindow)
     }
 
-    private var inspectedSample: PowerSample? {
-        if let hoveredSampleID,
-           let match = windowSamples.first(where: { $0.id == hoveredSampleID }) {
+    private var inspectedPoint: PowerHistoryPoint? {
+        if let hoveredPointID,
+           let match = windowPoints.first(where: { $0.id == hoveredPointID }) {
             return match
         }
-        return currentSample
+        return currentSample?.toHistoryPoint() ?? windowPoints.last
     }
 
     var body: some View {
@@ -394,7 +394,7 @@ struct OverviewView: View {
                         seriesLegendButton(series)
                     }
                     Spacer(minLength: 4)
-                    if let inspected = inspectedSample, hoveredSampleID != nil {
+                    if let inspected = inspectedPoint, hoveredPointID != nil {
                         Text("时间 \(PowerFormatting.clockTime(inspected.timestamp))")
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
@@ -405,7 +405,7 @@ struct OverviewView: View {
                     }
                 }
 
-                if windowSamples.count < 2 {
+                if windowPoints.count < 2 {
                     WarmupPlaceholderView(
                         title: "正在采集实时功耗曲线…",
                         subtitle: currentSample == nil
@@ -422,7 +422,7 @@ struct OverviewView: View {
     }
 
     private var chartSubtitle: String {
-        if hoveredSampleID != nil, let inspected = inspectedSample {
+        if hoveredPointID != nil, let inspected = inspectedPoint {
             return "悬停查看 \(PowerFormatting.clockTime(inspected.timestamp)) 瞬时功耗快照"
         }
         return "最近 \(store.chartTimeWindow.label) 功耗变化（悬停曲线查看精确读数，点击图例切换曲线）"
@@ -430,7 +430,7 @@ struct OverviewView: View {
 
     private func seriesLegendButton(_ series: PowerChartSeries) -> some View {
         let isEnabled = visibleSeries.contains(series)
-        let reading = inspectedSample.map { series.value(in: $0) }
+        let reading = inspectedPoint.map { series.value(in: $0) }
 
         return Button {
             if isEnabled {
@@ -471,9 +471,9 @@ struct OverviewView: View {
 
     private var chartMaxY: Double {
         var peak: Double = 5.0
-        for sample in windowSamples {
+        for point in windowPoints {
             for series in visibleSeries {
-                peak = max(peak, series.value(in: sample))
+                peak = max(peak, series.value(in: point))
             }
         }
         let headroom = max(peak * 1.18, peak + 2.0)
@@ -493,22 +493,22 @@ struct OverviewView: View {
         return chartMaxY
     }
 
-    private var hoveredSample: PowerSample? {
-        guard let hoveredSampleID else { return nil }
-        return windowSamples.first { $0.id == hoveredSampleID }
+    private var hoveredPoint: PowerHistoryPoint? {
+        guard let hoveredPointID else { return nil }
+        return windowPoints.first { $0.id == hoveredPointID }
     }
 
     private var powerChartView: some View {
-        let samples = windowSamples
+        let points = windowPoints
         let yMax = chartYUpperBound
 
         return Chart {
             if visibleSeries.contains(.total) {
-                ForEach(samples) { sample in
+                ForEach(points) { point in
                     AreaMark(
-                        x: .value("时间", sample.timestamp),
+                        x: .value("时间", point.timestamp),
                         yStart: .value("基准", 0),
-                        yEnd: .value("整机功耗", max(0, sample.totalSystemWatts)),
+                        yEnd: .value("整机功耗", max(0, point.totalSystemWatts)),
                         series: .value("系列", "整机")
                     )
                     .interpolationMethod(.monotone)
@@ -524,8 +524,8 @@ struct OverviewView: View {
                     )
 
                     LineMark(
-                        x: .value("时间", sample.timestamp),
-                        y: .value("功耗", max(0, sample.totalSystemWatts)),
+                        x: .value("时间", point.timestamp),
+                        y: .value("功耗", max(0, point.totalSystemWatts)),
                         series: .value("系列", "整机")
                     )
                     .interpolationMethod(.monotone)
@@ -536,10 +536,10 @@ struct OverviewView: View {
 
             ForEach([PowerChartSeries.cpu, .gpu, .ane, .dram]) { series in
                 if visibleSeries.contains(series) {
-                    ForEach(samples) { sample in
+                    ForEach(points) { point in
                         LineMark(
-                            x: .value("时间", sample.timestamp),
-                            y: .value("功耗", series.value(in: sample)),
+                            x: .value("时间", point.timestamp),
+                            y: .value("功耗", series.value(in: point)),
                             series: .value("系列", series.label)
                         )
                         .interpolationMethod(.monotone)
@@ -564,7 +564,7 @@ struct OverviewView: View {
                     }
             }
 
-            if let hovered = hoveredSample {
+            if let hovered = hoveredPoint {
                 RuleMark(x: .value("选中时间", hovered.timestamp))
                     .foregroundStyle(Color.primary.opacity(0.25))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -622,28 +622,28 @@ struct OverviewView: View {
                         switch phase {
                         case .active(let location):
                             guard let plotFrame = proxy.plotFrame else {
-                                hoveredSampleID = nil
+                                hoveredPointID = nil
                                 return
                             }
                             let frame = geometry[plotFrame]
                             let relativeX = location.x - frame.origin.x
                             guard relativeX >= 0, relativeX <= frame.width,
                                   let date: Date = proxy.value(atX: relativeX) else {
-                                hoveredSampleID = nil
+                                hoveredPointID = nil
                                 return
                             }
-                            hoveredSampleID = nearestSample(to: date, in: samples)?.id
+                            hoveredPointID = nearestPoint(to: date, in: points)?.id
                         case .ended:
-                            hoveredSampleID = nil
+                            hoveredPointID = nil
                         }
                     }
             }
         }
     }
 
-    private func nearestSample(to date: Date, in samples: [PowerSample]) -> PowerSample? {
-        guard !samples.isEmpty else { return nil }
-        return samples.min { lhs, rhs in
+    private func nearestPoint(to date: Date, in points: [PowerHistoryPoint]) -> PowerHistoryPoint? {
+        guard !points.isEmpty else { return nil }
+        return points.min { lhs, rhs in
             abs(lhs.timestamp.timeIntervalSince(date)) < abs(rhs.timestamp.timeIntervalSince(date))
         }
     }

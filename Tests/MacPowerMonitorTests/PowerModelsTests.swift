@@ -157,4 +157,64 @@ final class PowerModelsTests: XCTestCase {
         XCTAssertEqual(ThermalStateLevel(processInfoState: .serious), .serious)
         XCTAssertEqual(ThermalStateLevel(processInfoState: .critical), .critical)
     }
+
+    func testPowerHistoryPointConversionAndCompactFootprint() {
+        let now = Date(timeIntervalSince1970: 1_760_000_123)
+        let sample = PowerSample(
+            timestamp: now,
+            totalSystemWatts: 22.4,
+            socPackageWatts: 11.2,
+            cpuWatts: 6.1,
+            gpuWatts: 2.0,
+            aneWatts: 0.3,
+            dramWatts: 0.9,
+            otherSocWatts: 1.9,
+            wallEstimateWatts: 25.0,
+            adapterLossWatts: 2.6,
+            systemVoltageV: 12.58,
+            systemCurrentA: 1.78,
+            cpuUsagePercent: 25.5,
+            gpuUsagePercent: 8.0,
+            gpuMemoryUsedMB: 512.0,
+            thermalState: .fair,
+            temperatures: [
+                SensorReading(id: "c1", name: "CPU", category: .cpu, valueCelsius: 60.0),
+                SensorReading(id: "g1", name: "GPU", category: .gpu, valueCelsius: 50.0)
+            ],
+            powerSource: PowerSourceInfo(
+                isDesktopMac: false,
+                externalConnected: true,
+                isCharging: true,
+                batteryPercent: 77.5,
+                batteryPowerWatts: 15.0
+            )
+        )
+
+        let point = sample.toHistoryPoint()
+        XCTAssertEqual(point.id, now)
+        XCTAssertEqual(point.timestamp, now)
+        XCTAssertEqual(point.totalSystemWatts, 22.4, accuracy: 0.001)
+        XCTAssertEqual(point.socPackageWatts, 11.2, accuracy: 0.001)
+        XCTAssertEqual(point.cpuWatts, 6.1, accuracy: 0.001)
+        XCTAssertEqual(point.gpuWatts, 2.0, accuracy: 0.001)
+        XCTAssertEqual(point.aneWatts, 0.3, accuracy: 0.001)
+        XCTAssertEqual(point.dramWatts, 0.9, accuracy: 0.001)
+        XCTAssertEqual(point.otherSocWatts, 1.9, accuracy: 0.001)
+        XCTAssertEqual(point.wallEstimateWatts, 25.0, accuracy: 0.001)
+        XCTAssertEqual(point.adapterLossWatts, 2.6, accuracy: 0.001)
+        XCTAssertEqual(point.systemVoltageV, 12.58, accuracy: 0.001)
+        XCTAssertEqual(point.systemCurrentA, 1.78, accuracy: 0.001)
+        XCTAssertEqual(point.maxTemperatureC ?? 0, 60.0, accuracy: 0.001)
+        XCTAssertEqual(point.averageTemperatureC ?? 0, 55.0, accuracy: 0.001)
+        XCTAssertEqual(point.thermalState, .fair)
+        XCTAssertFalse(point.isDesktopMac)
+        XCTAssertTrue(point.externalConnected)
+        XCTAssertTrue(point.isCharging)
+        XCTAssertEqual(point.batteryPercent ?? 0, 77.5, accuracy: 0.001)
+        XCTAssertEqual(point.batteryPowerWatts ?? 0, 15.0, accuracy: 0.001)
+
+        // Verify compact pure-value memory layout (<= 256 bytes per history point)
+        XCTAssertLessThanOrEqual(MemoryLayout<PowerHistoryPoint>.stride, 256)
+        XCTAssertEqual(SamplingDetailLevel.allCases, [.minimal, .popover, .full])
+    }
 }

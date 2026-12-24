@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import MacPowerMonitorCore
@@ -7,6 +8,11 @@ private final class MockTelemetryProvider: PowerTelemetryProviding, @unchecked S
     private var samplesToReturn: [PowerSample]
     private var index = 0
     private let profile: HardwareProfile
+    private var _requestedDetails: [SamplingDetailLevel] = []
+
+    var requestedDetails: [SamplingDetailLevel] {
+        lock.withLock { _requestedDetails }
+    }
 
     init(profile: HardwareProfile, samples: [PowerSample]) {
         self.profile = profile
@@ -18,7 +24,12 @@ private final class MockTelemetryProvider: PowerTelemetryProviding, @unchecked S
     }
 
     func sample() async -> PowerSample {
+        await sample(detail: .full)
+    }
+
+    func sample(detail: SamplingDetailLevel) async -> PowerSample {
         lock.withLock {
+            _requestedDetails.append(detail)
             guard !samplesToReturn.isEmpty else { return PowerSample() }
             let s = samplesToReturn[min(index, samplesToReturn.count - 1)]
             index += 1
@@ -48,7 +59,10 @@ final class PowerMonitorStoreTests: XCTestCase {
         try await super.tearDown()
     }
 
-    private func makeStore(maxHistoryCount: Int = 1800, samples: [PowerSample] = []) -> PowerMonitorStore {
+    private func makeStoreAndProvider(
+        maxHistoryCount: Int = 1800,
+        samples: [PowerSample] = []
+    ) -> (PowerMonitorStore, MockTelemetryProvider) {
         let profile = HardwareProfile(
             chipName: "Apple M6",
             modelIdentifier: "Mac18,5",
@@ -58,15 +72,20 @@ final class PowerMonitorStoreTests: XCTestCase {
                 CoreTier(name: "Performance", count: 4, perfLevel: 1),
                 CoreTier(name: "Efficiency", count: 6, perfLevel: 2)
             ],
-            totalMemoryGB: 32,
+            totalMemoryGB: 16,
             osVersion: "macOS 27.4"
         )
         let provider = MockTelemetryProvider(profile: profile, samples: samples)
-        return PowerMonitorStore(
+        let store = PowerMonitorStore(
             provider: provider,
             maxHistoryCount: maxHistoryCount,
             userDefaults: defaults
         )
+        return (store, provider)
+    }
+
+    private func makeStore(maxHistoryCount: Int = 1800, samples: [PowerSample] = []) -> PowerMonitorStore {
+        makeStoreAndProvider(maxHistoryCount: maxHistoryCount, samples: samples).0
     }
 
     func testSessionEnergyIntegrationAccuracyAndStats() {
@@ -75,11 +94,8 @@ final class PowerMonitorStoreTests: XCTestCase {
         store.currencySymbol = "¥"
 
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
-        // t=0s: 10W system, 4W SoC
         store.ingestSample(PowerSample(timestamp: t0, totalSystemWatts: 10.0, socPackageWatts: 4.0))
-        // t=1800s (0.5h): 30W system, 14W SoC -> trapezoidal energy = 0.5*(10+30)*0.5 = 10.0 Wh
         store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(1800), totalSystemWatts: 30.0, socPackageWatts: 14.0))
-        // t=3600s (+0.5h): 50W system, 24W SoC -> trapezoidal energy = 0.5*(30+50)*0.5 = 20.0 Wh -> cumulative = 30.0 Wh
         store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(3600), totalSystemWatts: 50.0, socPackageWatts: 24.0))
 
         XCTAssertEqual(store.history.count, 3)
@@ -100,24 +116,20 @@ final class PowerMonitorStoreTests: XCTestCase {
         let store = makeStore()
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
 
-        // 0s -> 3600s at constant 20W => 20 Wh
         store.ingestSample(PowerSample(timestamp: t0, totalSystemWatts: 20.0, socPackageWatts: 8.0))
         store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(3600), totalSystemWatts: 20.0, socPackageWatts: 8.0))
         XCTAssertEqual(store.sessionStats.totalEnergyWh, 20.0, accuracy: 0.001)
 
-        // Pause for 10 hours!
         store.pause()
         XCTAssertTrue(store.isPaused)
         store.togglePause()
         XCTAssertFalse(store.isPaused)
 
-        // Next sample arrives 10 hours later; gap should NOT be integrated
         let tAfterPause = t0.addingTimeInterval(3600 + 36_000)
         store.ingestSample(PowerSample(timestamp: tAfterPause, totalSystemWatts: 20.0, socPackageWatts: 8.0))
         XCTAssertEqual(store.sessionStats.totalEnergyWh, 20.0, accuracy: 0.001)
         XCTAssertEqual(store.sessionStats.elapsedSeconds, 3600.0, accuracy: 0.001)
 
-        // Subsequent 1800s at 20W => +10 Wh (total 30 Wh)
         store.ingestSample(PowerSample(timestamp: tAfterPause.addingTimeInterval(1800), totalSystemWatts: 20.0, socPackageWatts: 8.0))
         XCTAssertEqual(store.sessionStats.totalEnergyWh, 30.0, accuracy: 0.001)
         XCTAssertEqual(store.sessionStats.elapsedSeconds, 5400.0, accuracy: 0.001)
@@ -147,7 +159,6 @@ final class PowerMonitorStoreTests: XCTestCase {
         let store = makeStore(maxHistoryCount: 15)
         let base = Date(timeIntervalSince1970: 1_760_000_000)
 
-        // Ingest 20 samples spaced 10s apart -> last 15 kept (indices 5..19, timestamps +50s..+190s)
         for i in 0..<20 {
             store.ingestSample(
                 PowerSample(
@@ -161,7 +172,6 @@ final class PowerMonitorStoreTests: XCTestCase {
         XCTAssertEqual(store.history.count, 15)
         XCTAssertEqual(store.sessionStats.sampleCount, 20)
 
-        // Latest sample is at +190s; 1-minute window includes +130s..+190s (7 samples)
         let oneMin = store.samples(in: .oneMinute)
         XCTAssertEqual(oneMin.count, 7)
 
@@ -172,12 +182,14 @@ final class PowerMonitorStoreTests: XCTestCase {
     func testMenuBarFormattingAndExportHelpers() throws {
         let store = makeStore()
         XCTAssertEqual(store.menuBarTitle, "-- W")
+        XCTAssertEqual(store.menuBarModel.title, "-- W")
 
         store.ingestSample(PowerSample(totalSystemWatts: 18.4, socPackageWatts: 6.2))
 
         store.menuBarDisplayMode = .iconAndTotalWatts
         XCTAssertTrue(store.menuBarShowsIcon)
         XCTAssertEqual(store.menuBarTitle, "18.4W")
+        XCTAssertEqual(store.menuBarModel.title, "18.4W")
 
         store.menuBarDisplayMode = .totalWattsOnly
         XCTAssertFalse(store.menuBarShowsIcon)
@@ -201,6 +213,85 @@ final class PowerMonitorStoreTests: XCTestCase {
         let decoded = try decoder.decode(ExportService.ExportPayload.self, from: jsonData)
         XCTAssertEqual(decoded.samples.count, 1)
         XCTAssertEqual(decoded.samples[0].totalSystemWatts, 18.4, accuracy: 0.001)
+    }
+
+    func testBackgroundSilentBufferingZeroStoreChurnAndWakeFlush() throws {
+        let store = makeStore()
+        var cancellables = Set<AnyCancellable>()
+        var didReceiveBackgroundNotification = false
+        NotificationCenter.default.publisher(for: .macPowerMonitorDidEnterBackground)
+            .sink { _ in
+                didReceiveBackgroundNotification = true
+            }
+            .store(in: &cancellables)
+
+        // Transition into pure background
+        XCTAssertEqual(store.activeSamplingDetail, .full)
+        store.setMainWindowVisible(false)
+        XCTAssertFalse(store.isMainWindowVisible)
+        XCTAssertFalse(store.isAnyUIVisible)
+        XCTAssertEqual(store.activeSamplingDetail, .minimal)
+        XCTAssertTrue(didReceiveBackgroundNotification)
+
+        var storeObjectWillChangeCount = 0
+        var menuBarObjectWillChangeCount = 0
+
+        store.objectWillChange.sink { _ in
+            storeObjectWillChangeCount += 1
+        }.store(in: &cancellables)
+
+        store.menuBarModel.objectWillChange.sink { _ in
+            menuBarObjectWillChangeCount += 1
+        }.store(in: &cancellables)
+
+        // Ingest 3 samples over 1 hour while completely backgrounded
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        store.ingestSample(PowerSample(timestamp: t0, totalSystemWatts: 10.0, socPackageWatts: 4.0))
+        store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(1800), totalSystemWatts: 30.0, socPackageWatts: 14.0))
+        store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(3600), totalSystemWatts: 50.0, socPackageWatts: 24.0))
+
+        // Zero PowerMonitorStore view invalidations in background, while menu bar stays live
+        XCTAssertEqual(storeObjectWillChangeCount, 0, "PowerMonitorStore.objectWillChange must NOT fire in pure background")
+        XCTAssertEqual(menuBarObjectWillChangeCount, 3, "MenuBarStatusModel should update live for each wattage change")
+        XCTAssertEqual(store.menuBarModel.title, "50.0W")
+
+        // Published UI state stays untouched until wake, while exports read buffered history
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertTrue(store.makeCSVString().contains("50.000"))
+
+        // Wake main window -> buffered history & Wh stats flush immediately
+        store.setMainWindowVisible(true)
+        XCTAssertEqual(store.activeSamplingDetail, .full)
+        XCTAssertEqual(store.history.count, 3)
+        XCTAssertEqual(store.sessionStats.sampleCount, 3)
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 30.0, accuracy: 0.0001)
+        XCTAssertEqual(store.sessionStats.peakSystemWatts, 50.0, accuracy: 0.001)
+        XCTAssertEqual(store.currentSample?.totalSystemWatts ?? 0, 50.0, accuracy: 0.001)
+    }
+
+    func testVisibilityTransitionsSelectTieredSamplingDetailLevel() async {
+        let s = PowerSample(timestamp: Date(), totalSystemWatts: 15.0, socPackageWatts: 6.0)
+        let (store, provider) = makeStoreAndProvider(samples: [s])
+
+        // Main window visible -> .full
+        XCTAssertEqual(store.activeSamplingDetail, .full)
+        await store.sampleNow()
+
+        // Main window hidden -> .minimal
+        store.setMainWindowVisible(false)
+        XCTAssertEqual(store.activeSamplingDetail, .minimal)
+        await store.sampleNow()
+
+        // Popover opened while main window hidden -> .popover
+        store.setPopoverVisible(true)
+        XCTAssertEqual(store.activeSamplingDetail, .popover)
+        await store.sampleNow()
+
+        // Popover closed -> back to .minimal
+        store.setPopoverVisible(false)
+        XCTAssertEqual(store.activeSamplingDetail, .minimal)
+
+        XCTAssertEqual(provider.requestedDetails, [.full, .minimal, .popover])
     }
 
     func testSampleNowAndStartStopLifecycle() async throws {

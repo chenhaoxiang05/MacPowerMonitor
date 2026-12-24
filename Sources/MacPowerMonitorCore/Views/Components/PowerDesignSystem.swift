@@ -519,15 +519,69 @@ struct WarmupPlaceholderView: View {
 // MARK: - Cached Native macOS App Icon Loader
 
 @MainActor
-final class AppIconCache {
-    static let shared = AppIconCache()
+public final class AppIconCache {
+    public static let shared = AppIconCache()
+
+    public let maxEntries: Int = 64
 
     private var cache: [String: NSImage] = [:]
-    private lazy var defaultExecutableIcon: NSImage = {
-        NSWorkspace.shared.icon(for: .unixExecutable)
-    }()
+    private var insertionOrder: [String] = []
+    private var cachedDefaultExecutableIcon: NSImage?
+    private nonisolated(unsafe) var observerTokens: [NSObjectProtocol] = []
 
-    func icon(for path: String?) -> NSImage {
+    private init() {
+        let center = NotificationCenter.default
+        observerTokens.append(
+            center.addObserver(
+                forName: .macPowerMonitorDidEnterBackground,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    AppIconCache.shared.clear()
+                }
+            }
+        )
+        observerTokens.append(
+            center.addObserver(
+                forName: NSApplication.didHideNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    AppIconCache.shared.clear()
+                }
+            }
+        )
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in observerTokens {
+            center.removeObserver(token)
+        }
+    }
+
+    private var defaultExecutableIcon: NSImage {
+        if let cachedDefaultExecutableIcon {
+            return cachedDefaultExecutableIcon
+        }
+        let icon = NSWorkspace.shared.icon(for: .unixExecutable)
+        cachedDefaultExecutableIcon = icon
+        return icon
+    }
+
+    public var count: Int {
+        cache.count
+    }
+
+    public func clear() {
+        cache.removeAll(keepingCapacity: false)
+        insertionOrder.removeAll(keepingCapacity: false)
+        cachedDefaultExecutableIcon = nil
+    }
+
+    public func icon(for path: String?) -> NSImage {
         guard let path, !path.isEmpty else {
             return defaultExecutableIcon
         }
@@ -540,10 +594,12 @@ final class AppIconCache {
         } else {
             icon = defaultExecutableIcon
         }
-        if cache.count >= 256 {
-            cache.removeAll(keepingCapacity: true)
+        while cache.count >= maxEntries, !insertionOrder.isEmpty {
+            let oldest = insertionOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
         }
         cache[path] = icon
+        insertionOrder.append(path)
         return icon
     }
 }

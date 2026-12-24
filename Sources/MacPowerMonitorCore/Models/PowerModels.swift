@@ -1,5 +1,12 @@
 import Foundation
 
+// MARK: - App Notifications
+
+public extension Notification.Name {
+    static let macPowerMonitorOpenMainWindow = Notification.Name("MacPowerMonitor.openMainWindow")
+    static let macPowerMonitorDidEnterBackground = Notification.Name("MacPowerMonitor.didEnterBackground")
+}
+
 // MARK: - Navigation & Settings Enums
 
 public enum NavigationTab: String, CaseIterable, Identifiable, Codable, Sendable, Hashable {
@@ -71,6 +78,15 @@ public enum SamplingInterval: Double, CaseIterable, Identifiable, Codable, Senda
         case .fiveSeconds: return "5s"
         }
     }
+}
+
+public enum SamplingDetailLevel: String, CaseIterable, Codable, Sendable, Hashable {
+    /// Background resident mode (main window hidden/closed AND popover closed): fast wattage only.
+    case minimal
+    /// Menu bar popover open while main window is hidden/closed: wattage + SoC temp + top apps.
+    case popover
+    /// Main dashboard visible: full sensors, fans, GPU stats, and process attribution.
+    case full
 }
 
 public enum ChartTimeWindow: Int, CaseIterable, Identifiable, Codable, Sendable, Hashable {
@@ -440,6 +456,85 @@ public struct HardwareProfile: Codable, Sendable, Hashable {
     )
 }
 
+/// Compact value-type time-series record retained in rolling history (zero heap allocations per point).
+public struct PowerHistoryPoint: Identifiable, Codable, Sendable, Hashable {
+    public var id: Date { timestamp }
+
+    public let timestamp: Date
+    public let totalSystemWatts: Double
+    public let socPackageWatts: Double
+    public let cpuWatts: Double
+    public let gpuWatts: Double
+    public let aneWatts: Double
+    public let dramWatts: Double
+    public let otherSocWatts: Double
+    public let wallEstimateWatts: Double
+    public let adapterLossWatts: Double
+    public let systemVoltageV: Double
+    public let systemCurrentA: Double
+    public let cpuUsagePercent: Double
+    public let gpuUsagePercent: Double
+    public let gpuMemoryUsedMB: Double
+    public let maxTemperatureC: Double?
+    public let averageTemperatureC: Double?
+    public let thermalState: ThermalStateLevel
+    public let batteryPercent: Double?
+    public let batteryPowerWatts: Double?
+    public let isDesktopMac: Bool
+    public let externalConnected: Bool
+    public let isCharging: Bool
+
+    public init(
+        timestamp: Date = Date(),
+        totalSystemWatts: Double = 0,
+        socPackageWatts: Double = 0,
+        cpuWatts: Double = 0,
+        gpuWatts: Double = 0,
+        aneWatts: Double = 0,
+        dramWatts: Double = 0,
+        otherSocWatts: Double = 0,
+        wallEstimateWatts: Double = 0,
+        adapterLossWatts: Double = 0,
+        systemVoltageV: Double = 0,
+        systemCurrentA: Double = 0,
+        cpuUsagePercent: Double = 0,
+        gpuUsagePercent: Double = 0,
+        gpuMemoryUsedMB: Double = 0,
+        maxTemperatureC: Double? = nil,
+        averageTemperatureC: Double? = nil,
+        thermalState: ThermalStateLevel = .nominal,
+        batteryPercent: Double? = nil,
+        batteryPowerWatts: Double? = nil,
+        isDesktopMac: Bool = true,
+        externalConnected: Bool = true,
+        isCharging: Bool = false
+    ) {
+        self.timestamp = timestamp
+        self.totalSystemWatts = totalSystemWatts
+        self.socPackageWatts = socPackageWatts
+        self.cpuWatts = cpuWatts
+        self.gpuWatts = gpuWatts
+        self.aneWatts = aneWatts
+        self.dramWatts = dramWatts
+        self.otherSocWatts = otherSocWatts
+        self.wallEstimateWatts = wallEstimateWatts
+        self.adapterLossWatts = adapterLossWatts
+        self.systemVoltageV = systemVoltageV
+        self.systemCurrentA = systemCurrentA
+        self.cpuUsagePercent = cpuUsagePercent
+        self.gpuUsagePercent = gpuUsagePercent
+        self.gpuMemoryUsedMB = gpuMemoryUsedMB
+        self.maxTemperatureC = maxTemperatureC
+        self.averageTemperatureC = averageTemperatureC
+        self.thermalState = thermalState
+        self.batteryPercent = batteryPercent
+        self.batteryPowerWatts = batteryPowerWatts
+        self.isDesktopMac = isDesktopMac
+        self.externalConnected = externalConnected
+        self.isCharging = isCharging
+    }
+}
+
 public struct PowerSample: Identifiable, Codable, Sendable, Hashable {
     public let id: UUID
     public let timestamp: Date
@@ -482,6 +577,34 @@ public struct PowerSample: Identifiable, Codable, Sendable, Hashable {
         let target = socSensors.isEmpty ? temperatures : socSensors
         guard !target.isEmpty else { return nil }
         return target.reduce(0.0) { $0 + $1.valueCelsius } / Double(target.count)
+    }
+
+    public func toHistoryPoint() -> PowerHistoryPoint {
+        PowerHistoryPoint(
+            timestamp: timestamp,
+            totalSystemWatts: totalSystemWatts,
+            socPackageWatts: socPackageWatts,
+            cpuWatts: cpuWatts,
+            gpuWatts: gpuWatts,
+            aneWatts: aneWatts,
+            dramWatts: dramWatts,
+            otherSocWatts: otherSocWatts,
+            wallEstimateWatts: wallEstimateWatts ?? powerSource.wallEstimateWatts ?? 0,
+            adapterLossWatts: adapterLossWatts ?? powerSource.adapterEfficiencyLossWatts ?? 0,
+            systemVoltageV: systemVoltageV ?? powerSource.systemVoltageInV ?? 0,
+            systemCurrentA: systemCurrentA ?? powerSource.systemCurrentInA ?? 0,
+            cpuUsagePercent: cpuUsagePercent,
+            gpuUsagePercent: gpuUsagePercent,
+            gpuMemoryUsedMB: gpuMemoryUsedMB,
+            maxTemperatureC: peakTemperatureCelsius,
+            averageTemperatureC: averageSocTemperatureCelsius,
+            thermalState: thermalState,
+            batteryPercent: powerSource.batteryPercent,
+            batteryPowerWatts: powerSource.batteryPowerWatts,
+            isDesktopMac: powerSource.isDesktopMac,
+            externalConnected: powerSource.externalConnected,
+            isCharging: powerSource.isCharging
+        )
     }
 
     public init(
@@ -612,4 +735,11 @@ public struct SessionStats: Codable, Sendable, Hashable {
 public protocol PowerTelemetryProviding: Sendable {
     func readHardwareProfile() -> HardwareProfile
     func sample() async -> PowerSample
+    func sample(detail: SamplingDetailLevel) async -> PowerSample
+}
+
+public extension PowerTelemetryProviding {
+    func sample(detail: SamplingDetailLevel) async -> PowerSample {
+        await sample()
+    }
 }

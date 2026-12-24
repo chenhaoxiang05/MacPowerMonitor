@@ -95,15 +95,28 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         )
     }
 
+    /// Releases cached per-process delta baselines and metadata when entering `.minimal` background mode
+    /// so heap pages can be reclaimed immediately and returning to `.popover`/`.full` starts with zero stale deltas.
+    func resetCaches() {
+        lock.lock()
+        prevProcUsage.removeAll(keepingCapacity: false)
+        procMetaCache.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
     // MARK: - Live Sampling
 
-    func sample(attributableWatts: Double) -> SystemAndProcessSnapshot {
+    func sample(attributableWatts: Double, maxProcesses: Int = 25, includeGPU: Bool = true) -> SystemAndProcessSnapshot {
         lock.lock()
         defer { lock.unlock() }
 
         let cpuPercent = sampleCPUUsageLocked()
-        let gpu = readGPUStats()
-        let processes = snapshotProcessUsageLocked(attributableWatts: attributableWatts, collectMetadata: true)
+        let gpu = includeGPU ? readGPUStats() : GPUSnapshot()
+        let processes = snapshotProcessUsageLocked(
+            attributableWatts: attributableWatts,
+            collectMetadata: true,
+            maxProcesses: maxProcesses
+        )
 
         var notes: [String] = []
         if gpu.available, let model = gpu.modelDescription {
@@ -256,7 +269,7 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         let energyImpact: Double
     }
 
-    private func snapshotProcessUsageLocked(attributableWatts: Double, collectMetadata: Bool) -> [ProcessEnergyInfo] {
+    private func snapshotProcessUsageLocked(attributableWatts: Double, collectMetadata: Bool, maxProcesses: Int = 25) -> [ProcessEnergyInfo] {
         let neededBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard neededBytes > 0 else { return [] }
         let estimatedCount = Int(neededBytes) / MemoryLayout<pid_t>.size + 64
@@ -368,7 +381,7 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
             return a.memoryMB > b.memoryMB
         }
 
-        let topSlice = entries.prefix(25)
+        let topSlice = entries.prefix(max(maxProcesses, 1))
         let poolWatts = max(attributableWatts, 0)
         var results: [ProcessEnergyInfo] = []
         results.reserveCapacity(topSlice.count)

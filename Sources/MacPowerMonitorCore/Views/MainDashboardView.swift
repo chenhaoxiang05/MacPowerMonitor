@@ -20,16 +20,23 @@ public struct MainDashboardView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
-            sidebarContent
-                .navigationSplitViewColumnWidth(min: 196, ideal: 214, max: 244)
-        } detail: {
-            detailContent
-        }
-        .navigationTitle(store.selectedTab.title)
-        .navigationSubtitle(navigationSubtitleText)
-        .toolbar {
-            dashboardToolbar
+        Group {
+            if store.isMainWindowVisible {
+                NavigationSplitView {
+                    sidebarContent
+                        .navigationSplitViewColumnWidth(min: 196, ideal: 214, max: 244)
+                } detail: {
+                    detailContent
+                }
+                .navigationTitle(store.selectedTab.title)
+                .navigationSubtitle(navigationSubtitleText)
+                .toolbar {
+                    dashboardToolbar
+                }
+            } else {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 

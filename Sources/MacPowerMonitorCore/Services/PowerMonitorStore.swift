@@ -1,9 +1,19 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 
-public extension Notification.Name {
-    static let macPowerMonitorOpenMainWindow = Notification.Name("MacPowerMonitor.openMainWindow")
+/// Lightweight observable dedicated solely to the macOS Menu Bar label so
+/// background wattage updates never trigger `PowerMonitorStore` view invalidations.
+@MainActor
+public final class MenuBarStatusModel: ObservableObject {
+    @Published public var title: String
+    @Published public var showsIcon: Bool
+
+    public init(title: String = "-- W", showsIcon: Bool = true) {
+        self.title = title
+        self.showsIcon = showsIcon
+    }
 }
 
 @MainActor
@@ -20,16 +30,25 @@ public final class PowerMonitorStore: ObservableObject {
         static let chartTimeWindow = "MacPowerMonitor.chartTimeWindow"
     }
 
+    // MARK: - Lightweight Menu Bar Sub-Model
+
+    public let menuBarModel: MenuBarStatusModel
+
     // MARK: - Published Telemetry State
 
     @Published public private(set) var hardwareProfile: HardwareProfile
     @Published public private(set) var currentSample: PowerSample?
-    @Published public private(set) var history: [PowerSample] = []
+    @Published public private(set) var history: [PowerHistoryPoint] = []
     @Published public private(set) var sessionStats: SessionStats
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var isPaused: Bool = false
     @Published public private(set) var isHighPowerAlertActive: Bool = false
     @Published public private(set) var lastExportMessage: String?
+
+    // MARK: - Visibility State
+
+    @Published public private(set) var isMainWindowVisible: Bool = true
+    @Published public private(set) var isPopoverVisible: Bool = false
 
     // MARK: - Published Navigation & Settings
 
@@ -58,7 +77,7 @@ public final class PowerMonitorStore: ObservableObject {
                 return
             }
             userDefaults.set(sanitized, forKey: DefaultsKey.electricityRatePerKWh)
-            rebuildSessionStats()
+            rebuildSessionStats(publishToUI: isAnyUIVisible)
         }
     }
 
@@ -67,14 +86,14 @@ public final class PowerMonitorStore: ObservableObject {
             let trimmed = currencySymbol.trimmingCharacters(in: .whitespacesAndNewlines)
             let effective = trimmed.isEmpty ? "¥" : trimmed
             userDefaults.set(effective, forKey: DefaultsKey.currencySymbol)
-            rebuildSessionStats()
+            rebuildSessionStats(publishToUI: isAnyUIVisible)
         }
     }
 
     @Published public var highPowerAlertEnabled: Bool {
         didSet {
             userDefaults.set(highPowerAlertEnabled, forKey: DefaultsKey.highPowerAlertEnabled)
-            updateHighPowerAlert()
+            updateHighPowerAlert(publishToUI: isAnyUIVisible)
         }
     }
 
@@ -86,13 +105,14 @@ public final class PowerMonitorStore: ObservableObject {
                 return
             }
             userDefaults.set(sanitized, forKey: DefaultsKey.highPowerThresholdWatts)
-            updateHighPowerAlert()
+            updateHighPowerAlert(publishToUI: isAnyUIVisible)
         }
     }
 
     @Published public var menuBarDisplayMode: MenuBarDisplayMode {
         didSet {
             userDefaults.set(menuBarDisplayMode.rawValue, forKey: DefaultsKey.menuBarDisplayMode)
+            syncMenuBarModel()
         }
     }
 
@@ -100,11 +120,18 @@ public final class PowerMonitorStore: ObservableObject {
 
     public let maxHistoryCount: Int
 
-    // MARK: - Private Dependencies & Accumulators
+    // MARK: - Private Dependencies & Background Backing Buffers
 
     private let provider: any PowerTelemetryProviding
     private let userDefaults: UserDefaults
     private nonisolated(unsafe) var samplingTask: Task<Void, Never>?
+    private nonisolated(unsafe) var memoryReliefTask: Task<Void, Never>?
+
+    private var bufferedHistory: [PowerHistoryPoint] = []
+    private var bufferedSessionStats: SessionStats
+    private var bufferedLatestSample: PowerSample?
+    private var bufferedHighPowerAlertActive: Bool = false
+    private var backgroundTickCounter: Int = 0
 
     private var sessionStartTime: Date
     private var totalSampleCount: Int = 0
@@ -115,7 +142,8 @@ public final class PowerMonitorStore: ObservableObject {
     private var sumSocWatts: Double = 0
     private var peakSocWatts: Double = 0
     private var totalEnergyWh: Double = 0
-    private var lastIntegratedSample: PowerSample?
+    private var lastIntegratedTimestamp: Date?
+    private var lastIntegratedSystemWatts: Double = 0
     private var hasPausedGap: Bool = false
 
     // MARK: - Initialization
@@ -145,6 +173,12 @@ public final class PowerMonitorStore: ObservableObject {
             .flatMap(ChartTimeWindow.init(rawValue:)) ?? .fiveMinutes
 
         let now = Date()
+        let initialStats = SessionStats.empty(
+            startTime: now,
+            electricityRatePerKWh: max(0, savedRate),
+            currencySymbol: savedCurrency.isEmpty ? "¥" : savedCurrency
+        )
+
         self.sessionStartTime = now
         self.samplingInterval = initialInterval
         self.electricityRatePerKWh = max(0, savedRate)
@@ -153,15 +187,58 @@ public final class PowerMonitorStore: ObservableObject {
         self.highPowerThresholdWatts = min(max(savedAlertThreshold, 5), 500)
         self.menuBarDisplayMode = savedMenuBarMode
         self.chartTimeWindow = savedWindow
-        self.sessionStats = SessionStats.empty(
-            startTime: now,
-            electricityRatePerKWh: max(0, savedRate),
-            currencySymbol: savedCurrency.isEmpty ? "¥" : savedCurrency
+        self.sessionStats = initialStats
+        self.bufferedSessionStats = initialStats
+        self.menuBarModel = MenuBarStatusModel(
+            title: savedMenuBarMode == .iconOnly ? "" : "-- W",
+            showsIcon: savedMenuBarMode == .iconAndTotalWatts || savedMenuBarMode == .iconOnly
         )
     }
 
     deinit {
         samplingTask?.cancel()
+        memoryReliefTask?.cancel()
+    }
+
+    // MARK: - Visibility & Detail Level
+
+    public var isAnyUIVisible: Bool {
+        isMainWindowVisible || isPopoverVisible
+    }
+
+    public var activeSamplingDetail: SamplingDetailLevel {
+        if isMainWindowVisible {
+            return .full
+        }
+        if isPopoverVisible {
+            return .popover
+        }
+        return .minimal
+    }
+
+    public func setMainWindowVisible(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        let wasBackground = !isAnyUIVisible
+        let previousDetail = activeSamplingDetail
+        isMainWindowVisible = visible
+        handleVisibilityTransition(wasBackground: wasBackground, previousDetail: previousDetail)
+    }
+
+    public func setPopoverVisible(_ visible: Bool) {
+        guard isPopoverVisible != visible else { return }
+        let wasBackground = !isAnyUIVisible
+        let previousDetail = activeSamplingDetail
+        isPopoverVisible = visible
+        handleVisibilityTransition(wasBackground: wasBackground, previousDetail: previousDetail)
+    }
+
+    /// Synchronizes any silent background samples into the published UI properties.
+    public func flushBackgroundBuffer() {
+        currentSample = bufferedLatestSample
+        history = bufferedHistory
+        sessionStats = bufferedSessionStats
+        isHighPowerAlertActive = bufferedHighPowerAlertActive
+        syncMenuBarModel()
     }
 
     // MARK: - Lifecycle Controls
@@ -181,6 +258,8 @@ public final class PowerMonitorStore: ObservableObject {
     public func stop() {
         samplingTask?.cancel()
         samplingTask = nil
+        memoryReliefTask?.cancel()
+        memoryReliefTask = nil
         isRunning = false
         isPaused = false
         hasPausedGap = true
@@ -210,8 +289,17 @@ public final class PowerMonitorStore: ObservableObject {
 
     public func clearHistory() {
         let now = Date()
-        history.removeAll(keepingCapacity: true)
-        currentSample = nil
+        let emptyStats = SessionStats.empty(
+            startTime: now,
+            electricityRatePerKWh: electricityRatePerKWh,
+            currencySymbol: effectiveCurrencySymbol
+        )
+
+        bufferedHistory.removeAll(keepingCapacity: false)
+        bufferedLatestSample = nil
+        bufferedSessionStats = emptyStats
+        bufferedHighPowerAlertActive = false
+
         sessionStartTime = now
         totalSampleCount = 0
         activeElapsedSeconds = 0
@@ -221,43 +309,48 @@ public final class PowerMonitorStore: ObservableObject {
         sumSocWatts = 0
         peakSocWatts = 0
         totalEnergyWh = 0
-        lastIntegratedSample = nil
+        lastIntegratedTimestamp = nil
+        lastIntegratedSystemWatts = 0
         hasPausedGap = false
+
+        history.removeAll(keepingCapacity: false)
+        currentSample = nil
+        sessionStats = emptyStats
         isHighPowerAlertActive = false
-        sessionStats = SessionStats.empty(
-            startTime: now,
-            electricityRatePerKWh: electricityRatePerKWh,
-            currencySymbol: effectiveCurrencySymbol
-        )
+        syncMenuBarModel()
     }
 
     public func sampleNow() async {
+        let detail = activeSamplingDetail
         let provider = self.provider
-        let sample = await Task.detached(priority: .userInitiated) {
-            await provider.sample()
+        let priority: TaskPriority = detail == .minimal ? .utility : .userInitiated
+        let sample = await Task.detached(priority: priority) {
+            await provider.sample(detail: detail)
         }.value
         ingestSample(sample)
     }
 
     /// Deterministically ingests a single `PowerSample` into rolling history and live session stats.
+    /// In pure background (`!isMainWindowVisible && !isPopoverVisible`), updates only private
+    /// backing buffers and `menuBarModel` without firing `PowerMonitorStore.objectWillChange`.
     public func ingestSample(_ sample: PowerSample) {
         let systemWatts = max(0, sample.totalSystemWatts.isFinite ? sample.totalSystemWatts : 0)
         let socWatts = max(0, sample.socPackageWatts.isFinite ? sample.socPackageWatts : 0)
 
         if totalSampleCount == 0 {
             sessionStartTime = sample.timestamp
-        } else if !hasPausedGap, let previous = lastIntegratedSample {
-            let dt = sample.timestamp.timeIntervalSince(previous.timestamp)
+        } else if !hasPausedGap, let prevTimestamp = lastIntegratedTimestamp {
+            let dt = sample.timestamp.timeIntervalSince(prevTimestamp)
             if dt > 0 {
-                let prevWatts = max(0, previous.totalSystemWatts.isFinite ? previous.totalSystemWatts : 0)
-                let avgIntervalWatts = 0.5 * (prevWatts + systemWatts)
+                let avgIntervalWatts = 0.5 * (lastIntegratedSystemWatts + systemWatts)
                 totalEnergyWh += avgIntervalWatts * (dt / 3600.0)
                 activeElapsedSeconds += dt
             }
         }
 
         hasPausedGap = false
-        lastIntegratedSample = sample
+        lastIntegratedTimestamp = sample.timestamp
+        lastIntegratedSystemWatts = systemWatts
 
         totalSampleCount += 1
         sumSystemWatts += systemWatts
@@ -266,19 +359,34 @@ public final class PowerMonitorStore: ObservableObject {
         sumSocWatts += socWatts
         peakSocWatts = max(peakSocWatts, socWatts)
 
-        currentSample = sample
-        history.append(sample)
-        if history.count > maxHistoryCount {
-            history.removeFirst(history.count - maxHistoryCount)
+        let point = sample.toHistoryPoint()
+        bufferedLatestSample = sample
+        bufferedHistory.append(point)
+        if bufferedHistory.count > maxHistoryCount {
+            bufferedHistory.removeFirst(bufferedHistory.count - maxHistoryCount)
         }
 
-        rebuildSessionStats()
-        updateHighPowerAlert()
+        let publishToUI = isAnyUIVisible
+        rebuildSessionStats(publishToUI: publishToUI)
+        updateHighPowerAlert(publishToUI: publishToUI)
+
+        if publishToUI {
+            currentSample = sample
+            history = bufferedHistory
+        } else {
+            backgroundTickCounter += 1
+            if backgroundTickCounter >= 30 {
+                backgroundTickCounter = 0
+                Self.releaseMallocPressure()
+            }
+        }
+
+        syncMenuBarModel()
     }
 
     // MARK: - UI Computed Helpers
 
-    public func samples(in window: ChartTimeWindow) -> [PowerSample] {
+    public func samples(in window: ChartTimeWindow) -> [PowerHistoryPoint] {
         guard !history.isEmpty else { return [] }
         let referenceDate = currentSample?.timestamp ?? history.last?.timestamp ?? Date()
         let cutoff = referenceDate.addingTimeInterval(-window.seconds)
@@ -286,26 +394,11 @@ public final class PowerMonitorStore: ObservableObject {
     }
 
     public var menuBarShowsIcon: Bool {
-        switch menuBarDisplayMode {
-        case .iconAndTotalWatts, .iconOnly:
-            return true
-        case .totalWattsOnly, .totalAndSocWatts:
-            return false
-        }
+        menuBarModel.showsIcon
     }
 
     public var menuBarTitle: String {
-        guard let sample = currentSample else {
-            return menuBarDisplayMode == .iconOnly ? "" : "-- W"
-        }
-        switch menuBarDisplayMode {
-        case .iconAndTotalWatts, .totalWattsOnly:
-            return String(format: "%.1fW", sample.totalSystemWatts)
-        case .totalAndSocWatts:
-            return String(format: "%.1fW · %.1fW", sample.totalSystemWatts, sample.socPackageWatts)
-        case .iconOnly:
-            return ""
-        }
+        menuBarModel.title
     }
 
     public var highPowerAlertMessage: String? {
@@ -320,6 +413,8 @@ public final class PowerMonitorStore: ObservableObject {
     // MARK: - Window Helpers
 
     public func openMainWindow() {
+        NSApp.setActivationPolicy(.regular)
+        setMainWindowVisible(true)
         NotificationCenter.default.post(name: .macPowerMonitorOpenMainWindow, object: nil)
         NSApp.activate(ignoringOtherApps: true)
         for window in NSApp.windows where window.canBecomeMain {
@@ -330,20 +425,20 @@ public final class PowerMonitorStore: ObservableObject {
     // MARK: - Export Helpers
 
     public func makeCSVString() -> String {
-        ExportService.generateCSV(samples: history)
+        ExportService.generateCSV(samples: bufferedHistory)
     }
 
     public func makeJSONData() throws -> Data {
         try ExportService.generateJSON(
-            samples: history,
+            samples: bufferedHistory,
             hardwareProfile: hardwareProfile,
-            sessionStats: sessionStats
+            sessionStats: bufferedSessionStats
         )
     }
 
     public func exportCSV() {
         do {
-            if let url = try ExportService.saveCSVWithPanel(samples: history) {
+            if let url = try ExportService.saveCSVWithPanel(samples: bufferedHistory) {
                 lastExportMessage = "已导出 CSV：\(url.lastPathComponent)"
             }
         } catch {
@@ -354,9 +449,9 @@ public final class PowerMonitorStore: ObservableObject {
     public func exportJSON() {
         do {
             if let url = try ExportService.saveJSONWithPanel(
-                samples: history,
+                samples: bufferedHistory,
                 hardwareProfile: hardwareProfile,
-                sessionStats: sessionStats
+                sessionStats: bufferedSessionStats
             ) {
                 lastExportMessage = "已导出 JSON：\(url.lastPathComponent)"
             }
@@ -372,43 +467,155 @@ public final class PowerMonitorStore: ObservableObject {
         return trimmed.isEmpty ? "¥" : trimmed
     }
 
-    private func rebuildSessionStats() {
-        guard totalSampleCount > 0 else {
-            sessionStats = SessionStats.empty(
+    private func handleVisibilityTransition(wasBackground: Bool, previousDetail: SamplingDetailLevel) {
+        let nowBackground = !isAnyUIVisible
+
+        if nowBackground {
+            backgroundTickCounter = 0
+            // Release any heavy foreground process/sensor arrays retained in published `currentSample`
+            if let latest = bufferedLatestSample {
+                let slimSample = PowerSample(
+                    timestamp: latest.timestamp,
+                    totalSystemWatts: latest.totalSystemWatts,
+                    socPackageWatts: latest.socPackageWatts,
+                    cpuWatts: latest.cpuWatts,
+                    gpuWatts: latest.gpuWatts,
+                    aneWatts: latest.aneWatts,
+                    dramWatts: latest.dramWatts,
+                    otherSocWatts: latest.otherSocWatts,
+                    wallEstimateWatts: latest.wallEstimateWatts,
+                    adapterLossWatts: latest.adapterLossWatts,
+                    systemVoltageV: latest.systemVoltageV,
+                    systemCurrentA: latest.systemCurrentA,
+                    thermalState: latest.thermalState,
+                    powerSource: latest.powerSource
+                )
+                bufferedLatestSample = slimSample
+                currentSample = slimSample
+            }
+            NotificationCenter.default.post(name: .macPowerMonitorDidEnterBackground, object: nil)
+            scheduleBackgroundMemoryRelief()
+            return
+        }
+
+        // Entering foreground (main window or popover became visible)
+        memoryReliefTask?.cancel()
+        memoryReliefTask = nil
+
+        if wasBackground {
+            flushBackgroundBuffer()
+        }
+
+        let newDetail = activeSamplingDetail
+        if isRunning && !isPaused && detailRank(newDetail) > detailRank(previousDetail) {
+            Task { @MainActor [weak self] in
+                await self?.sampleNow()
+            }
+        }
+    }
+
+    private func detailRank(_ level: SamplingDetailLevel) -> Int {
+        switch level {
+        case .minimal: return 0
+        case .popover: return 1
+        case .full: return 2
+        }
+    }
+
+    private func scheduleBackgroundMemoryRelief() {
+        memoryReliefTask?.cancel()
+        memoryReliefTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, !Task.isCancelled, !self.isAnyUIVisible else { return }
+            Self.releaseMallocPressure()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, !self.isAnyUIVisible else { return }
+            Self.releaseMallocPressure()
+        }
+    }
+
+    private nonisolated static func releaseMallocPressure() {
+        _ = malloc_zone_pressure_relief(nil, 0)
+    }
+
+    private func syncMenuBarModel() {
+        let showsIcon: Bool
+        switch menuBarDisplayMode {
+        case .iconAndTotalWatts, .iconOnly:
+            showsIcon = true
+        case .totalWattsOnly, .totalAndSocWatts:
+            showsIcon = false
+        }
+
+        let title: String
+        if let sample = bufferedLatestSample {
+            switch menuBarDisplayMode {
+            case .iconAndTotalWatts, .totalWattsOnly:
+                title = String(format: "%.1fW", sample.totalSystemWatts)
+            case .totalAndSocWatts:
+                title = String(format: "%.1fW · %.1fW", sample.totalSystemWatts, sample.socPackageWatts)
+            case .iconOnly:
+                title = ""
+            }
+        } else {
+            title = menuBarDisplayMode == .iconOnly ? "" : "-- W"
+        }
+
+        if menuBarModel.showsIcon != showsIcon {
+            menuBarModel.showsIcon = showsIcon
+        }
+        if menuBarModel.title != title {
+            menuBarModel.title = title
+        }
+    }
+
+    private func rebuildSessionStats(publishToUI: Bool) {
+        let computed: SessionStats
+        if totalSampleCount == 0 {
+            computed = SessionStats.empty(
                 startTime: sessionStartTime,
                 electricityRatePerKWh: electricityRatePerKWh,
                 currencySymbol: effectiveCurrencySymbol
             )
-            return
+        } else {
+            let avgSystem = sumSystemWatts / Double(totalSampleCount)
+            let avgSoc = sumSocWatts / Double(totalSampleCount)
+            let minSystem = minSystemWatts.isFinite ? minSystemWatts : 0
+            let cost = (totalEnergyWh / 1000.0) * electricityRatePerKWh
+
+            computed = SessionStats(
+                startTime: sessionStartTime,
+                sampleCount: totalSampleCount,
+                elapsedSeconds: activeElapsedSeconds,
+                avgSystemWatts: avgSystem,
+                peakSystemWatts: peakSystemWatts,
+                minSystemWatts: minSystem,
+                avgSocWatts: avgSoc,
+                peakSocWatts: peakSocWatts,
+                totalEnergyWh: totalEnergyWh,
+                estimatedCost: cost,
+                electricityRatePerKWh: electricityRatePerKWh,
+                currencySymbol: effectiveCurrencySymbol
+            )
         }
 
-        let avgSystem = sumSystemWatts / Double(totalSampleCount)
-        let avgSoc = sumSocWatts / Double(totalSampleCount)
-        let minSystem = minSystemWatts.isFinite ? minSystemWatts : 0
-        let cost = (totalEnergyWh / 1000.0) * electricityRatePerKWh
-
-        sessionStats = SessionStats(
-            startTime: sessionStartTime,
-            sampleCount: totalSampleCount,
-            elapsedSeconds: activeElapsedSeconds,
-            avgSystemWatts: avgSystem,
-            peakSystemWatts: peakSystemWatts,
-            minSystemWatts: minSystem,
-            avgSocWatts: avgSoc,
-            peakSocWatts: peakSocWatts,
-            totalEnergyWh: totalEnergyWh,
-            estimatedCost: cost,
-            electricityRatePerKWh: electricityRatePerKWh,
-            currencySymbol: effectiveCurrencySymbol
-        )
+        bufferedSessionStats = computed
+        if publishToUI {
+            sessionStats = computed
+        }
     }
 
-    private func updateHighPowerAlert() {
-        guard highPowerAlertEnabled, let sample = currentSample else {
-            isHighPowerAlertActive = false
-            return
+    private func updateHighPowerAlert(publishToUI: Bool) {
+        let active: Bool
+        if highPowerAlertEnabled, let sample = bufferedLatestSample {
+            active = sample.totalSystemWatts >= highPowerThresholdWatts
+        } else {
+            active = false
         }
-        isHighPowerAlertActive = sample.totalSystemWatts >= highPowerThresholdWatts
+        bufferedHighPowerAlertActive = active
+        if publishToUI && isHighPowerAlertActive != active {
+            isHighPowerAlertActive = active
+        }
     }
 
     private func restartSamplingLoop() {
@@ -423,9 +630,11 @@ public final class PowerMonitorStore: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { break }
                 if !self.isPaused {
+                    let detail = self.activeSamplingDetail
                     let provider = self.provider
-                    let sample = await Task.detached(priority: .userInitiated) {
-                        await provider.sample()
+                    let priority: TaskPriority = detail == .minimal ? .utility : .userInitiated
+                    let sample = await Task.detached(priority: priority) {
+                        await provider.sample(detail: detail)
                     }.value
                     if Task.isCancelled { break }
                     if !self.isPaused {

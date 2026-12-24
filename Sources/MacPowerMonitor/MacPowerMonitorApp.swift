@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NSApp.setActivationPolicy(.regular)
         if !flag {
             NotificationCenter.default.post(name: .macPowerMonitorOpenMainWindow, object: nil)
         }
@@ -36,17 +37,177 @@ private struct CaptureConfiguration: Sendable {
     let appearanceName: String?
 }
 
+@MainActor
+final class WindowLifecycleCoordinator: ObservableObject {
+    weak var mainWindow: NSWindow?
+    private nonisolated(unsafe) var tokens: [NSObjectProtocol] = []
+    private weak var boundStore: PowerMonitorStore?
+    private var lockVisibleForCapture = false
+
+    func attach(window: NSWindow, store: PowerMonitorStore, lockVisibleForCapture: Bool) {
+        if mainWindow === window && boundStore === store {
+            return
+        }
+        detach()
+        self.mainWindow = window
+        self.boundStore = store
+        self.lockVisibleForCapture = lockVisibleForCapture
+
+        let center = NotificationCenter.default
+
+        tokens.append(
+            center.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncMainWindowVisibility()
+                }
+            }
+        )
+
+        tokens.append(
+            center.addObserver(
+                forName: NSWindow.didMiniaturizeNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.lockVisibleForCapture else { return }
+                    self.boundStore?.setMainWindowVisible(false)
+                }
+            }
+        )
+
+        tokens.append(
+            center.addObserver(
+                forName: NSWindow.didDeminiaturizeNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncMainWindowVisibility()
+                }
+            }
+        )
+
+        tokens.append(
+            center.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.mainWindow = nil
+                    self.boundStore?.setMainWindowVisible(false)
+                    if !self.lockVisibleForCapture {
+                        // Drop to lightweight menu-bar resident agent mode so macOS releases
+                        // Dock/window backing buffers while keeping MenuBarExtra active.
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                }
+            }
+        )
+
+        tokens.append(
+            center.addObserver(
+                forName: NSApplication.didHideNotification,
+                object: NSApp,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.lockVisibleForCapture else { return }
+                    self.boundStore?.setMainWindowVisible(false)
+                }
+            }
+        )
+
+        tokens.append(
+            center.addObserver(
+                forName: NSApplication.didUnhideNotification,
+                object: NSApp,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncMainWindowVisibility()
+                }
+            }
+        )
+
+        syncMainWindowVisibility()
+    }
+
+    func syncMainWindowVisibility() {
+        if lockVisibleForCapture {
+            boundStore?.setMainWindowVisible(true)
+            return
+        }
+        guard let window = mainWindow else {
+            boundStore?.setMainWindowVisible(false)
+            return
+        }
+        let visible = window.isVisible
+            && !window.isMiniaturized
+            && !NSApp.isHidden
+            && window.occlusionState.contains(.visible)
+        boundStore?.setMainWindowVisible(visible)
+    }
+
+    func detach() {
+        let center = NotificationCenter.default
+        for token in tokens {
+            center.removeObserver(token)
+        }
+        tokens.removeAll()
+        mainWindow = nil
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in tokens {
+            center.removeObserver(token)
+        }
+    }
+}
+
+private struct MainWindowAccessor: NSViewRepresentable {
+    let onWindowAvailable: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        Task { @MainActor in
+            if let window = view.window {
+                onWindowAvailable(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            Task { @MainActor in
+                onWindowAvailable(window)
+            }
+        }
+    }
+}
+
 @main
 struct MacPowerMonitorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: PowerMonitorStore
     private let captureConfig: CaptureConfiguration?
+    private let closeWindowAfterSeconds: Double?
 
     init() {
         let initialTab = Self.resolveInitialTab()
         let initialInterval = Self.resolveInitialInterval()
         let captureConfig = Self.resolveCaptureConfiguration()
+        let closeAfter = Self.resolveCloseWindowAfterSeconds()
         self.captureConfig = captureConfig
+        self.closeWindowAfterSeconds = closeAfter
 
         let engine = PowerTelemetryEngine()
         let store = PowerMonitorStore(
@@ -65,7 +226,8 @@ struct MacPowerMonitorApp: App {
             MainWindowHostView(
                 store: store,
                 appDelegate: appDelegate,
-                captureConfig: captureConfig
+                captureConfig: captureConfig,
+                closeWindowAfterSeconds: closeWindowAfterSeconds
             )
             .frame(minWidth: 860, minHeight: 580)
         }
@@ -109,7 +271,7 @@ struct MacPowerMonitorApp: App {
         MenuBarExtra {
             MenuBarPopoverHostView(store: store)
         } label: {
-            MenuBarStatusLabel(store: store)
+            MenuBarStatusLabel(model: store.menuBarModel)
         }
         .menuBarExtraStyle(.window)
     }
@@ -148,6 +310,15 @@ struct MacPowerMonitorApp: App {
         return SamplingInterval(rawValue: seconds)
     }
 
+    private static func resolveCloseWindowAfterSeconds() -> Double? {
+        guard let rawValue = argumentValue(named: "--close-window-after"),
+              let seconds = Double(rawValue),
+              seconds >= 0.5 else {
+            return nil
+        }
+        return seconds
+    }
+
     private static func resolveCaptureConfiguration() -> CaptureConfiguration? {
         guard let rawDir = argumentValue(named: "--capture-tabs"), !rawDir.isEmpty else {
             return nil
@@ -173,11 +344,24 @@ private struct MainWindowHostView: View {
     @ObservedObject var store: PowerMonitorStore
     let appDelegate: AppDelegate
     let captureConfig: CaptureConfiguration?
+    let closeWindowAfterSeconds: Double?
+
     @Environment(\.openWindow) private var openWindow
+    @StateObject private var windowCoordinator = WindowLifecycleCoordinator()
     @State private var didStartCapture = false
+    @State private var didScheduleAutoClose = false
 
     var body: some View {
         MainDashboardView(store: store)
+            .background(
+                MainWindowAccessor { window in
+                    windowCoordinator.attach(
+                        window: window,
+                        store: store,
+                        lockVisibleForCapture: captureConfig != nil
+                    )
+                }
+            )
             .onAppear {
                 appDelegate.onLaunch = {
                     if !store.isRunning {
@@ -197,16 +381,41 @@ private struct MainWindowHostView: View {
                         break
                     }
                 }
+                store.setMainWindowVisible(true)
                 NSApp.activate(ignoringOtherApps: true)
+
                 if let captureConfig, !didStartCapture {
                     didStartCapture = true
                     Task { @MainActor in
                         await Self.runTabCapture(store: store, config: captureConfig)
                     }
                 }
+
+                if let closeAfter = closeWindowAfterSeconds, !didScheduleAutoClose {
+                    didScheduleAutoClose = true
+                    Task { @MainActor in
+                        let delayNs = UInt64(closeAfter * 1_000_000_000)
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        if let window = windowCoordinator.mainWindow
+                            ?? NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
+                            window.close()
+                        } else {
+                            store.setMainWindowVisible(false)
+                            NSApp.setActivationPolicy(.accessory)
+                        }
+                    }
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .macPowerMonitorOpenMainWindow)) { _ in
-                openWindow(id: "main")
+                NSApp.setActivationPolicy(.regular)
+                if let existing = windowCoordinator.mainWindow
+                    ?? NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    existing.deminiaturize(nil)
+                    existing.makeKeyAndOrderFront(nil)
+                } else {
+                    openWindow(id: "main")
+                }
+                store.setMainWindowVisible(true)
                 NSApp.activate(ignoringOtherApps: true)
             }
     }
@@ -224,7 +433,6 @@ private struct MainWindowHostView: View {
             return
         }
 
-        // Wait for live telemetry samples to populate charts, processes, and stats
         let initialDelayNs = UInt64(config.delaySeconds * 1_000_000_000)
         try? await Task.sleep(nanoseconds: initialDelayNs)
 
@@ -357,24 +565,37 @@ private struct MenuBarPopoverHostView: View {
                 if !store.isRunning {
                     store.start()
                 }
+                store.setPopoverVisible(true)
+            }
+            .onDisappear {
+                store.setPopoverVisible(false)
             }
             .onReceive(NotificationCenter.default.publisher(for: .macPowerMonitorOpenMainWindow)) { _ in
-                openWindow(id: "main")
+                NSApp.setActivationPolicy(.regular)
+                if let existing = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    existing.deminiaturize(nil)
+                    existing.makeKeyAndOrderFront(nil)
+                } else {
+                    openWindow(id: "main")
+                }
+                store.setMainWindowVisible(true)
                 NSApp.activate(ignoringOtherApps: true)
             }
     }
 }
 
+/// Observes ONLY `MenuBarStatusModel` so pure-background sampling updates the status bar
+/// without observing or invalidating `PowerMonitorStore` or any dashboard views.
 private struct MenuBarStatusLabel: View {
-    @ObservedObject var store: PowerMonitorStore
+    @ObservedObject var model: MenuBarStatusModel
 
     var body: some View {
         HStack(spacing: 3) {
-            if store.menuBarShowsIcon {
+            if model.showsIcon {
                 Image(systemName: "bolt.fill")
             }
-            if !store.menuBarTitle.isEmpty {
-                Text(store.menuBarTitle)
+            if !model.title.isEmpty {
+                Text(model.title)
                     .monospacedDigit()
             }
         }

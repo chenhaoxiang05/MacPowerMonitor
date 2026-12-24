@@ -14,7 +14,7 @@ final class ExportServiceTests: XCTestCase {
                 CoreTier(name: "Performance", count: 4, perfLevel: 1),
                 CoreTier(name: "Efficiency", count: 6, perfLevel: 2)
             ],
-            totalMemoryGB: 32,
+            totalMemoryGB: 16,
             osVersion: "macOS 27.4"
         )
 
@@ -56,7 +56,7 @@ final class ExportServiceTests: XCTestCase {
             topProcesses: [
                 ProcessEnergyInfo(
                     pid: 4242,
-                    name: "Xcode, \"Build\" Helper",
+                    name: "Xcode Helper",
                     bundleIdentifier: "com.apple.dt.Xcode",
                     cpuPercent: 45.2,
                     wakeupsPerSec: 120.0,
@@ -91,7 +91,8 @@ final class ExportServiceTests: XCTestCase {
                 isDesktopMac: false,
                 externalConnected: false,
                 isCharging: false,
-                batteryPercent: 84.5
+                batteryPercent: 84.5,
+                batteryPowerWatts: -18.25
             ),
             topProcesses: [
                 ProcessEnergyInfo(
@@ -121,29 +122,34 @@ final class ExportServiceTests: XCTestCase {
         return (profile, stats, [sample1, sample2])
     }
 
-    func testCSVSerializationHeadersEscapingAndRows() {
+    func testCSVSerializationHeadersAndHistoryPoints() {
         let (_, _, samples) = makeSampleFixtures()
-        let csv = ExportService.generateCSV(samples: samples)
-        let lines = csv.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        let points = samples.map { $0.toHistoryPoint() }
 
+        let csvFromPoints = ExportService.generateCSV(samples: points)
+        let csvFromFull = ExportService.generateCSV(fullSamples: samples)
+        XCTAssertEqual(csvFromPoints, csvFromFull, "fullSamples overload must produce identical CSV")
+
+        let lines = csvFromPoints.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         XCTAssertEqual(lines.count, 3, "Expected header plus 2 data rows")
 
         let headerColumns = lines[0].split(separator: ",").map(String.init)
-        XCTAssertEqual(headerColumns.count, 26)
+        XCTAssertEqual(headerColumns.count, 23)
         XCTAssertEqual(headerColumns.first, "timestamp")
         XCTAssertEqual(headerColumns[1], "total_system_w")
         XCTAssertEqual(headerColumns[2], "soc_package_w")
-        XCTAssertEqual(headerColumns[20], "is_desktop_mac")
-        XCTAssertEqual(headerColumns[24], "top_process")
-        XCTAssertEqual(headerColumns[25], "top_process_w")
+        XCTAssertEqual(headerColumns[16], "max_temp_c")
+        XCTAssertEqual(headerColumns[17], "avg_temp_c")
+        XCTAssertEqual(headerColumns[18], "is_desktop_mac")
+        XCTAssertEqual(headerColumns[21], "battery_pct")
+        XCTAssertEqual(headerColumns[22], "battery_power_w")
 
-        // Verify CSV escaping of comma & quotes in process name
-        XCTAssertTrue(lines[1].contains("\"Xcode, \"\"Build\"\" Helper\""), "Process name with commas/quotes must be RFC 4180 escaped")
-        XCTAssertTrue(lines[1].contains(",24.500,9.200,4.100,2.300,0.400,1.800,0.600,"))
-        XCTAssertTrue(lines[1].contains(",true,true,false,"))
+        // Row 1: Desktop AC mode with temps 48.2 max, 46.1 avg
+        XCTAssertTrue(lines[1].contains(",24.500,9.200,4.100,2.300,0.400,1.800,0.600,27.000,2.500,12.050,2.030,"))
+        XCTAssertTrue(lines[1].contains(",nominal,48.2,46.1,true,true,false,"))
 
-        // Second row is MacBook battery mode
-        XCTAssertTrue(lines[2].contains(",false,false,false,84.5,WindowServer,1.500"))
+        // Row 2: MacBook battery mode
+        XCTAssertTrue(lines[2].contains(",fair,,,false,false,false,84.5,-18.250"))
     }
 
     func testCSVSerializationEmptySamplesHasHeaderOnly() {
@@ -155,25 +161,40 @@ final class ExportServiceTests: XCTestCase {
 
     func testJSONSerializationRoundTrip() throws {
         let (profile, stats, samples) = makeSampleFixtures()
+        let points = samples.map { $0.toHistoryPoint() }
+
         let data = try ExportService.generateJSON(
-            samples: samples,
+            samples: points,
             hardwareProfile: profile,
             sessionStats: stats
         )
         XCTAssertGreaterThan(data.count, 100)
 
+        let dataFromFull = try ExportService.generateJSON(
+            fullSamples: samples,
+            hardwareProfile: profile,
+            sessionStats: stats
+        )
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded = try decoder.decode(ExportService.ExportPayload.self, from: data)
+        let decodedFull = try decoder.decode(ExportService.ExportPayload.self, from: dataFromFull)
 
         XCTAssertEqual(decoded.hardwareProfile.chipName, "Apple M6")
         XCTAssertEqual(decoded.hardwareProfile.totalCores, 12)
         XCTAssertEqual(decoded.sessionStats.sampleCount, 2)
         XCTAssertEqual(decoded.sessionStats.peakSystemWatts, 32.0, accuracy: 0.001)
         XCTAssertEqual(decoded.samples.count, 2)
+        XCTAssertEqual(decoded.samples, decodedFull.samples)
+
         XCTAssertEqual(decoded.samples[0].totalSystemWatts, 24.5, accuracy: 0.001)
-        XCTAssertEqual(decoded.samples[0].topProcesses.first?.name, "Xcode, \"Build\" Helper")
-        XCTAssertEqual(decoded.samples[1].powerSource.isDesktopMac, false)
-        XCTAssertEqual(decoded.samples[1].powerSource.batteryPercent ?? 0, 84.5, accuracy: 0.001)
+        XCTAssertEqual(decoded.samples[0].maxTemperatureC ?? 0, 48.2, accuracy: 0.001)
+        XCTAssertEqual(decoded.samples[0].averageTemperatureC ?? 0, 46.1, accuracy: 0.001)
+        XCTAssertTrue(decoded.samples[0].isDesktopMac)
+
+        XCTAssertFalse(decoded.samples[1].isDesktopMac)
+        XCTAssertEqual(decoded.samples[1].batteryPercent ?? 0, 84.5, accuracy: 0.001)
+        XCTAssertEqual(decoded.samples[1].batteryPowerWatts ?? 0, -18.25, accuracy: 0.001)
     }
 }

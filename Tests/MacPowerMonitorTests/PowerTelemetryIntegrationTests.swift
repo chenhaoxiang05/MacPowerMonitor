@@ -101,4 +101,66 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
         let maxWakeups = samples.flatMap(\.topProcesses).map(\.wakeupsPerSec).max() ?? 0
         XCTAssertGreaterThan(maxWakeups, 0.0, "Expected non-zero live process wakeup rates across samples")
     }
+
+    func testTieredSamplingMinimalPopoverFullAndLatencyOnAppleM6() async throws {
+        let engine = PowerTelemetryEngine()
+
+        // 1. Warm up in full mode
+        _ = await engine.sample(detail: .full)
+        try await Task.sleep(nanoseconds: 350_000_000)
+
+        let fullStart = DispatchTime.now().uptimeNanoseconds
+        let fullSample = await engine.sample(detail: .full)
+        let fullMs = Double(DispatchTime.now().uptimeNanoseconds - fullStart) / 1_000_000.0
+
+        XCTAssertGreaterThan(fullSample.totalSystemWatts, 2.0)
+        XCTAssertGreaterThan(fullSample.socPackageWatts, 0.0)
+        XCTAssertFalse(fullSample.topProcesses.isEmpty)
+        XCTAssertFalse(fullSample.temperatures.isEmpty)
+
+        // 2. Switch to .minimal (background mode): skips processes, temps, fans, GPU scan
+        var minimalDurationsMs: [Double] = []
+        var lastMinimal = PowerSample()
+        for _ in 0..<3 {
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let start = DispatchTime.now().uptimeNanoseconds
+            let s = await engine.sample(detail: .minimal)
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
+            minimalDurationsMs.append(elapsedMs)
+            lastMinimal = s
+
+            XCTAssertGreaterThan(s.totalSystemWatts, 2.0, "minimal mode must still report live totalSystemWatts")
+            XCTAssertLessThan(s.totalSystemWatts, 250.0)
+            XCTAssertGreaterThan(s.socPackageWatts, 0.0, "minimal mode must still report live socPackageWatts")
+            XCTAssertTrue(s.topProcesses.isEmpty, "minimal mode must skip process scanning")
+            XCTAssertTrue(s.temperatures.isEmpty, "minimal mode must skip full temperature array")
+            XCTAssertTrue(s.fans.isEmpty, "minimal mode must skip fan queries")
+            XCTAssertTrue(s.powerSource.isDesktopMac)
+        }
+
+        let avgMinimalMs = minimalDurationsMs.reduce(0, +) / Double(minimalDurationsMs.count)
+        XCTAssertLessThan(avgMinimalMs, 50.0, "minimal mode should stay very fast (got \(avgMinimalMs)ms)")
+        XCTAssertGreaterThan(lastMinimal.totalSystemWatts, 2.0)
+
+        // 3. Step up to .popover mode: wattage + lightweight temps + small top process list, no fans
+        try await Task.sleep(nanoseconds: 350_000_000)
+        _ = await engine.sample(detail: .popover)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let popoverSample = await engine.sample(detail: .popover)
+
+        XCTAssertGreaterThan(popoverSample.totalSystemWatts, 2.0)
+        XCTAssertGreaterThan(popoverSample.socPackageWatts, 0.0)
+        XCTAssertFalse(popoverSample.topProcesses.isEmpty, "popover mode should return top processes")
+        XCTAssertLessThanOrEqual(popoverSample.topProcesses.count, 5, "popover mode should cap topProcesses to <= 5")
+        XCTAssertTrue(popoverSample.fans.isEmpty, "popover mode should skip fan queries")
+
+        // 4. Return to .full mode: verify clean recovery after minimal cache reset
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let recoveredFull = await engine.sample(detail: .full)
+        XCTAssertGreaterThan(recoveredFull.totalSystemWatts, 2.0)
+        XCTAssertFalse(recoveredFull.topProcesses.isEmpty)
+        XCTAssertFalse(recoveredFull.temperatures.isEmpty)
+        XCTAssertTrue(recoveredFull.backendStatus.ioReportAvailable)
+        print(String(format: "[TieredTelemetry] full=%.2fms, avgMinimal=%.2fms", fullMs, avgMinimalMs))
+    }
 }
