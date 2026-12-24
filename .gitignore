@@ -1,0 +1,27 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# Packaged release artifacts
+dist/
+*.dmg
+*.zip
+*.pkg
+*.app/
+SHA256SUMS.txt
+
+# macOS & editor clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
