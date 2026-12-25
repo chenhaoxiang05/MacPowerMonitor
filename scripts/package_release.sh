@@ -6,6 +6,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="MacPowerMonitor"
 DIST_DIR="$PROJECT_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+HELPER_BUNDLE="$APP_BUNDLE/Contents/Helpers/MacPowerMonitorDashboard.app"
 INFO_PLIST="$PROJECT_ROOT/Resources/Info.plist"
 
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST")"
@@ -17,10 +18,15 @@ DMG_PATH="$DIST_DIR/$DMG_NAME"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 SUMS_PATH="$DIST_DIR/SHA256SUMS.txt"
 
+echo "==> Cleaning stale release archives in $DIST_DIR..."
+mkdir -p "$DIST_DIR"
+rm -f "$DIST_DIR/${APP_NAME}-"*.dmg "$DIST_DIR/${APP_NAME}-"*.zip "$SUMS_PATH"
+
 echo "==> Step 1/4: Building release app bundle ($APP_NAME v$VERSION, $ARCH)..."
 "$SCRIPT_DIR/build_app.sh"
 
-echo "==> Verifying app bundle signature..."
+echo "==> Verifying nested helper and outer app bundle signatures..."
+codesign --verify --deep --strict "$HELPER_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Step 2/4: Creating drag-to-install DMG ($DMG_NAME)..."

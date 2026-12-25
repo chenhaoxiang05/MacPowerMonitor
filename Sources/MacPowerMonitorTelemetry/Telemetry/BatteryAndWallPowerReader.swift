@@ -8,10 +8,24 @@ internal struct BatteryAndWallSnapshot: Sendable {
     let notes: [String]
 }
 
-internal final class BatteryAndWallPowerReader: Sendable {
-    init() {}
+internal final class BatteryAndWallPowerReader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedService: io_service_t = 0
 
-    func read() -> BatteryAndWallSnapshot {
+    init() {
+        lock.lock()
+        cachedService = Self.openPowerSourceService()
+        lock.unlock()
+    }
+
+    deinit {
+        if cachedService != 0 {
+            IOObjectRelease(cachedService)
+            cachedService = 0
+        }
+    }
+
+    func read(includeNotes: Bool = true) -> BatteryAndWallSnapshot {
         guard let props = readPowerSourceProperties() else {
             return BatteryAndWallSnapshot(
                 powerSource: PowerSourceInfo(
@@ -21,7 +35,7 @@ internal final class BatteryAndWallPowerReader: Sendable {
                 ),
                 powerTelemetryAvailable: false,
                 powerTelemetryUpdateAgeSeconds: nil,
-                notes: ["未找到 AppleSmartBattery / IOPMPowerSource 服务"]
+                notes: includeNotes ? ["未找到 AppleSmartBattery / IOPMPowerSource 服务"] : []
             )
         }
 
@@ -110,7 +124,7 @@ internal final class BatteryAndWallPowerReader: Sendable {
                 wallEstimateWatts = sysIn + loss
             }
 
-            if powerTelemetryAvailable {
+            if powerTelemetryAvailable && includeNotes {
                 notes.append(isDesktopMac ? "桌面 Mac 交流供电遥测 (PowerTelemetryData)" : "AppleSmartBattery 供电遥测活跃")
             }
         }
@@ -211,19 +225,39 @@ internal final class BatteryAndWallPowerReader: Sendable {
     // MARK: - IORegistry Helpers
 
     private func readPowerSourceProperties() -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if cachedService == 0 {
+            cachedService = Self.openPowerSourceService()
+        }
+        guard cachedService != 0 else { return nil }
+
+        var propsRef: Unmanaged<CFMutableDictionary>?
+        var kr = IORegistryEntryCreateCFProperties(cachedService, &propsRef, kCFAllocatorDefault, 0)
+        if kr != KERN_SUCCESS {
+            // Re-open service once in case the registry handle invalidated across sleep/wake
+            IOObjectRelease(cachedService)
+            cachedService = Self.openPowerSourceService()
+            guard cachedService != 0 else { return nil }
+            propsRef = nil
+            kr = IORegistryEntryCreateCFProperties(cachedService, &propsRef, kCFAllocatorDefault, 0)
+        }
+        if kr == KERN_SUCCESS, let dict = propsRef?.takeRetainedValue() as? [String: Any] {
+            return dict
+        }
+        return nil
+    }
+
+    private static func openPowerSourceService() -> io_service_t {
         for serviceName in ["AppleSmartBattery", "IOPMPowerSource"] {
             guard let matching = IOServiceMatching(serviceName) else { continue }
             let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-            if service == 0 { continue }
-            defer { IOObjectRelease(service) }
-
-            var propsRef: Unmanaged<CFMutableDictionary>?
-            let kr = IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0)
-            if kr == KERN_SUCCESS, let dict = propsRef?.takeRetainedValue() as? [String: Any] {
-                return dict
+            if service != 0 {
+                return service
             }
         }
-        return nil
+        return 0
     }
 
     private func boolValue(_ raw: Any?) -> Bool? {

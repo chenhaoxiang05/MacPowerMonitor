@@ -147,6 +147,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
     private var totalDiscoveredTempSensors: Int = 0
     private var fanCount: Int = 0
     private var socPowerRailDetected = false
+    private var fullSensorsDiscovered = false
     private var initNotes: [String] = []
 
     private static let typeFlt  = fourCC("flt ")
@@ -197,7 +198,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         defer { lock.unlock() }
 
         let thermalState = ThermalStateLevel(processInfoState: ProcessInfo.processInfo.thermalState)
-        let rails = readPowerRailsLocked()
+        let rails = readPowerRailsLocked(includeCPUBuckRails: true)
 
         return SMCAndThermalSnapshot(
             smcAvailable: smcAvailable,
@@ -208,7 +209,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             systemTotalPowerWatts: rails.pstr,
             dcInPowerWatts: rails.pdtr,
             socRailPowerWatts: rails.ppmr,
-            cpuRailPowerWatts: rails.pp0b,
+            cpuRailPowerWatts: rails.cpuRails,
             dramPowerWatts: rails.phpm,
             dcInVoltageV: rails.vd0r,
             dcInCurrentA: rails.id0r,
@@ -222,8 +223,10 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        ensureFullSensorsDiscoveredLocked()
+
         let thermalState = ThermalStateLevel(processInfoState: ProcessInfo.processInfo.thermalState)
-        let rails = readPowerRailsLocked()
+        let rails = readPowerRailsLocked(includeCPUBuckRails: false)
         var temperatures: [SensorReading] = []
         temperatures.reserveCapacity(coreTempSpecs.count)
 
@@ -249,7 +252,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             systemTotalPowerWatts: rails.pstr,
             dcInPowerWatts: rails.pdtr,
             socRailPowerWatts: rails.ppmr,
-            cpuRailPowerWatts: rails.pp0b,
+            cpuRailPowerWatts: rails.cpuRails,
             dramPowerWatts: rails.phpm,
             dcInVoltageV: rails.vd0r,
             dcInCurrentA: rails.id0r,
@@ -261,13 +264,13 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         var pstr: Double?
         var pdtr: Double?
         var ppmr: Double?
-        var pp0b: Double?
+        var cpuRails: Double?
         var phpm: Double?
         var vd0r: Double?
         var id0r: Double?
     }
 
-    private func readPowerRailsLocked() -> PowerRails {
+    private func readPowerRailsLocked(includeCPUBuckRails: Bool) -> PowerRails {
         var rails = PowerRails()
         guard smcAvailable && smcConn != 0 else { return rails }
 
@@ -278,7 +281,15 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
                 ?? readValidPowerLocked("PD0R", minW: 0.2, maxW: 600.0)
         }
         rails.ppmr = readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0)
-        rails.pp0b = readValidPowerLocked("PP0b", minW: 0.01, maxW: 300.0)
+        if includeCPUBuckRails {
+            // Sum P/S-cluster buck (PP0b) + E-cluster bucks (PP4b, PP2b) so deep idle still reports real E-core watts
+            let pRail = readValidPowerLocked("PP0b", minW: 0.0, maxW: 300.0)
+            let eRailA = readValidPowerLocked("PP4b", minW: 0.0, maxW: 50.0)
+            let eRailB = readValidPowerLocked("PP2b", minW: 0.0, maxW: 50.0)
+            if pRail != nil || eRailA != nil || eRailB != nil {
+                rails.cpuRails = (pRail ?? 0) + (eRailA ?? 0) + (eRailB ?? 0)
+            }
+        }
         rails.phpm = readValidPowerLocked("PHPM", minW: 0.05, maxW: 60.0)
 
         if let v = readDoubleLocked("VD0R"), v.isFinite, v > 1.0, v < 60.0 {
@@ -294,12 +305,14 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        ensureFullSensorsDiscoveredLocked()
+
         let thermalState = ThermalStateLevel(processInfoState: ProcessInfo.processInfo.thermalState)
         var temperatures: [SensorReading] = []
         var fans: [FanReading] = []
         var notes = initNotes
 
-        let rails = readPowerRailsLocked()
+        let rails = readPowerRailsLocked(includeCPUBuckRails: false)
 
         if smcAvailable && smcConn != 0 {
             // Read fans
@@ -363,7 +376,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             systemTotalPowerWatts: rails.pstr,
             dcInPowerWatts: rails.pdtr,
             socRailPowerWatts: rails.ppmr,
-            cpuRailPowerWatts: rails.pp0b,
+            cpuRailPowerWatts: rails.cpuRails,
             dramPowerWatts: rails.phpm,
             dcInVoltageV: rails.vd0r,
             dcInCurrentA: rails.id0r,
@@ -395,11 +408,19 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         self.smcConn = conn
         self.smcAvailable = true
 
-        // Pre-cache key metadata for power & fan keys
-        for key in ["PSTR", "PDTR", "PD0R", "PPMR", "PP0b", "PHPM", "VD0R", "ID0R", "FNum"] {
+        // Minimal init: pre-cache ONLY the fast power/electrical rail keys (<2ms, tiny footprint for resident agent).
+        // Full thermal sensor & fan discovery (#KEY scan) is deferred lazily to the first .popover / .full sample.
+        for key in ["PSTR", "PDTR", "PD0R", "PPMR", "PP0b", "PP4b", "PP2b", "PHPM", "VD0R", "ID0R"] {
             _ = resolveKeyMetaLocked(key)
         }
         socPowerRailDetected = (readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0) != nil)
+    }
+
+    private func ensureFullSensorsDiscoveredLocked() {
+        guard !fullSensorsDiscovered, smcAvailable, smcConn != 0 else { return }
+        fullSensorsDiscovered = true
+
+        _ = resolveKeyMetaLocked("FNum")
         if let fnum = readDoubleLocked("FNum"), fnum.isFinite, fnum >= 0, fnum <= 4 {
             fanCount = Int(fnum)
             for idx in 0..<fanCount {

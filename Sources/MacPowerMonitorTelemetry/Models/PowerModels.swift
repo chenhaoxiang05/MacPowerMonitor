@@ -81,9 +81,9 @@ public enum SamplingInterval: Double, CaseIterable, Identifiable, Codable, Senda
 }
 
 public enum SamplingDetailLevel: String, CaseIterable, Codable, Sendable, Hashable {
-    /// Background resident mode (main window hidden/closed AND popover closed): fast wattage only.
+    /// Background resident mode (pure-AppKit menu bar agent): fast wattage only.
     case minimal
-    /// Menu bar popover open while main window is hidden/closed: wattage + SoC temp + top apps.
+    /// Menu bar popover mode: wattage + core SoC temps + top apps.
     case popover
     /// Main dashboard visible: full sensors, fans, GPU stats, and process attribution.
     case full

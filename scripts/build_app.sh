@@ -4,31 +4,58 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="MacPowerMonitor"
+HELPER_NAME="MacPowerMonitorDashboard"
 DIST_DIR="$PROJECT_ROOT/dist"
+
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+HELPERS_DIR="$CONTENTS_DIR/Helpers"
 
-echo "==> Building $APP_NAME (release)..."
+HELPER_BUNDLE="$HELPERS_DIR/$HELPER_NAME.app"
+HELPER_CONTENTS_DIR="$HELPER_BUNDLE/Contents"
+HELPER_MACOS_DIR="$HELPER_CONTENTS_DIR/MacOS"
+HELPER_RESOURCES_DIR="$HELPER_CONTENTS_DIR/Resources"
+
+echo "==> Building $APP_NAME (agent) & $HELPER_NAME (dashboard) (release)..."
 cd "$PROJECT_ROOT"
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
-EXECUTABLE_PATH="$BIN_DIR/$APP_NAME"
-if [[ ! -x "$EXECUTABLE_PATH" ]]; then
-    echo "Error: Release executable not found at $EXECUTABLE_PATH" >&2
+AGENT_EXEC="$BIN_DIR/$APP_NAME"
+DASHBOARD_EXEC="$BIN_DIR/$HELPER_NAME"
+
+if [[ ! -x "$AGENT_EXEC" ]]; then
+    echo "Error: Agent release executable not found at $AGENT_EXEC" >&2
+    exit 1
+fi
+if [[ ! -x "$DASHBOARD_EXEC" ]]; then
+    echo "Error: Dashboard release executable not found at $DASHBOARD_EXEC" >&2
     exit 1
 fi
 
-echo "==> Assembling app bundle at $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+echo "==> Auditing Agent dynamic linkage (must have ZERO SwiftUI/Charts/Metal/CoreSVG frameworks)..."
+if otool -L "$AGENT_EXEC" | grep -E "SwiftUI\.framework|Charts\.framework|Metal\.framework|CoreSVG\.framework|libswiftSwiftUI|libswiftCharts"; then
+    echo "Error: Agent binary unexpectedly linked forbidden UI/Graphics frameworks!" >&2
+    exit 1
+fi
 
-cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
+echo "==> Assembling two-process app bundle at $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$HELPER_MACOS_DIR" "$HELPER_RESOURCES_DIR"
+
+# Outer pure-AppKit Menu Bar Resident Agent
+cp "$AGENT_EXEC" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$PROJECT_ROOT/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
+
+# Nested on-demand SwiftUI Dashboard Helper
+cp "$DASHBOARD_EXEC" "$HELPER_MACOS_DIR/$HELPER_NAME"
+chmod +x "$HELPER_MACOS_DIR/$HELPER_NAME"
+cp "$PROJECT_ROOT/Resources/DashboardInfo.plist" "$HELPER_CONTENTS_DIR/Info.plist"
+printf 'APPL????' > "$HELPER_CONTENTS_DIR/PkgInfo"
 
 echo "==> Generating AppIcon.icns..."
 ICON_TMP_DIR="$(mktemp -d)"
@@ -65,7 +92,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
     let cornerRadius = cardRect.width * 0.225
     let cardPath = CGPath(roundedRect: cardRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
 
-    // Deep slate/indigo radial-feel linear gradient background
     ctx.saveGState()
     ctx.addPath(cardPath)
     ctx.clip()
@@ -84,7 +110,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
         )
     }
 
-    // Ambient blue/cyan energy glow behind bolt
     let glowCenter = CGPoint(x: size * 0.5, y: size * 0.52)
     let glowColors = [
         CGColor(red: 0.16, green: 0.65, blue: 1.0, alpha: 0.42),
@@ -102,7 +127,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
         )
     }
 
-    // Subtle telemetry gauge ring
     let ringCenter = CGPoint(x: size * 0.5, y: size * 0.5)
     let ringRadius = size * 0.33
     ctx.setLineWidth(max(1.5, size * 0.032))
@@ -117,7 +141,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
     )
     ctx.strokePath()
 
-    // Active gauge arc
     ctx.setStrokeColor(CGColor(red: 0.25, green: 0.78, blue: 1.0, alpha: 0.85))
     ctx.addArc(
         center: ringCenter,
@@ -128,7 +151,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
     )
     ctx.strokePath()
 
-    // Crisp lightning bolt emblem
     let bolt = CGMutablePath()
     bolt.move(to: CGPoint(x: size * 0.54, y: size * 0.77))
     bolt.addLine(to: CGPoint(x: size * 0.34, y: size * 0.49))
@@ -161,7 +183,6 @@ func renderIcon(pixelSize: Int, to url: URL) throws {
     }
     ctx.restoreGState()
 
-    // Subtle glass top highlight rim
     ctx.restoreGState()
     ctx.addPath(cardPath)
     ctx.setLineWidth(max(1.0, size * 0.012))
@@ -199,9 +220,12 @@ SWIFT_EOF
 
 swift "$ICON_TMP_DIR/generate_icon.swift" "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+cp "$RESOURCES_DIR/AppIcon.icns" "$HELPER_RESOURCES_DIR/AppIcon.icns"
 
-echo "==> Ad-hoc signing $APP_BUNDLE..."
+echo "==> Ad-hoc signing nested helper first, then outer $APP_BUNDLE..."
+codesign --force --deep --sign - "$HELPER_BUNDLE"
 codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$HELPER_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 BINARY_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"

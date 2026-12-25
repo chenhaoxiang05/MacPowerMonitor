@@ -115,11 +115,31 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         return energyModelHasCPUDetected
     }
 
+    /// True if PMP Energy is needed for CPU power (Energy Model lacks CPU) and not yet warmed up.
+    var needsPMPBaseline: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sym = symbols,
+              sym.stateGetCount != nil, sym.stateGetName != nil, sym.stateGetResidency != nil,
+              !energyModelHasCPUDetected else {
+            return false
+        }
+        return pmpEnergySub?.lastSample == nil
+    }
+
+    /// Lazily creates the PMP Energy subscription and captures its initial baseline (called only for `.popover`/`.full`).
+    func preparePMPBaseline() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sym = symbols, !energyModelHasCPUDetected else { return }
+        ensurePMPSubscriptionAndBaselineLocked(sym: sym)
+    }
+
     func sample(includePMPEnergy: Bool = true) -> IOReportPowerSnapshot {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let sym = symbols, (energyModelSub != nil || pmpEnergySub != nil) else {
+        guard let sym = symbols, (energyModelSub != nil || pmpEnergySub != nil || includePMPEnergy) else {
             return IOReportPowerSnapshot(
                 available: false,
                 channelsSummary: "不可用",
@@ -145,12 +165,16 @@ internal final class IOReportPowerReader: @unchecked Sendable {
 
         let pmpResult: PMPEnergyResult
         if includePMPEnergy && !emResult.hasCPU {
-            pmpResult = samplePMPEnergyLocked(sym: sym)
+            if pmpEnergySub == nil {
+                ensurePMPSubscriptionAndBaselineLocked(sym: sym)
+                pmpResult = PMPEnergyResult()
+            } else {
+                pmpResult = samplePMPEnergyLocked(sym: sym)
+            }
         } else {
-            // Clear stale PMP baseline when skipping PMP in minimal mode so waking starts fresh
-            if !includePMPEnergy {
-                pmpEnergySub?.lastSample = nil
-                pmpEnergySub?.lastTimestampNs = 0
+            // Release PMP subscription completely when entering .minimal so CF dictionaries are reclaimed immediately
+            if !includePMPEnergy && pmpEnergySub != nil {
+                pmpEnergySub = nil
             }
             pmpResult = PMPEnergyResult()
         }
@@ -270,9 +294,19 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         )
         self.symbols = sym
 
+        // Subscribe only to lightweight Energy Model on init; PMP Energy is subscribed lazily for .popover/.full
         self.energyModelSub = subscribe(sym: sym, group: "Energy Model", subGroup: nil)
-        if sym.stateGetCount != nil && sym.stateGetName != nil && sym.stateGetResidency != nil {
-            self.pmpEnergySub = subscribe(sym: sym, group: "PMP", subGroup: "Energy")
+    }
+
+    private func ensurePMPSubscriptionAndBaselineLocked(sym: Symbols) {
+        guard sym.stateGetCount != nil, sym.stateGetName != nil, sym.stateGetResidency != nil else { return }
+        if pmpEnergySub == nil {
+            pmpEnergySub = subscribe(sym: sym, group: "PMP", subGroup: "Energy")
+        }
+        if let pmp = pmpEnergySub, pmp.lastSample == nil,
+           let sample = sym.createSamples(pmp.subscription, pmp.subbedChannels, nil)?.takeRetainedValue() {
+            pmp.lastSample = sample
+            pmp.lastTimestampNs = DispatchTime.now().uptimeNanoseconds
         }
     }
 

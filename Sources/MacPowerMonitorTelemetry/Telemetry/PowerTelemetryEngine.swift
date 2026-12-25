@@ -5,7 +5,8 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
     private let ioReportReader: IOReportPowerReader
     private let batteryReader: BatteryAndWallPowerReader
     private let smcReader: SMCAndThermalReader
-    private let processReader: ProcessAndSystemReader
+    // Lazily instantiated ONLY on .popover / .full so pure-AppKit .minimal resident agent never allocates process state
+    private var processReader: ProcessAndSystemReader?
     private let samplingLock = NSLock()
     private var hasCompletedFirstSample = false
     private var lastDetailLevel: SamplingDetailLevel?
@@ -16,7 +17,7 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
         self.ioReportReader = IOReportPowerReader(hasThreePerfLevels: profile.coreTiers.count >= 3)
         self.batteryReader = BatteryAndWallPowerReader()
         self.smcReader = SMCAndThermalReader()
-        self.processReader = ProcessAndSystemReader(coreCount: profile.totalCores)
+        self.processReader = nil
     }
 
     public func readHardwareProfile() -> HardwareProfile {
@@ -28,8 +29,22 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
     }
 
     public func sample(detail: SamplingDetailLevel) async -> PowerSample {
-        // Ensure a brief baseline delta window on the very first cold call so sample #1 has live readings
+        // Prepare lazy baselines & determine whether a short one-time delta warmup is needed
         let needsWarmupWait: UInt64 = samplingLock.withLock {
+            if detail != .minimal {
+                var didInitLazyBaseline = false
+                if processReader == nil {
+                    processReader = ProcessAndSystemReader(coreCount: hardwareProfile.totalCores)
+                    didInitLazyBaseline = true
+                }
+                if ioReportReader.needsPMPBaseline {
+                    ioReportReader.preparePMPBaseline()
+                    didInitLazyBaseline = true
+                }
+                if didInitLazyBaseline {
+                    return 90_000_000 // 90ms so first .popover / .full sample has real process & PMP deltas
+                }
+            }
             if !hasCompletedFirstSample {
                 let elapsed = ioReportReader.timeSinceLastSampleSeconds
                 if elapsed < 0.08 {
@@ -58,17 +73,18 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
         }
 
         return autoreleasepool {
-            // Release per-process caches immediately when transitioning into pure background mode
-            if detail == .minimal && lastDetailLevel != .minimal {
-                processReader.resetCaches()
+            // Release ProcessAndSystemReader completely when entering or running .minimal background mode
+            if detail == .minimal, let existingReader = processReader {
+                existingReader.resetCaches()
+                processReader = nil
             }
 
             let timestamp = Date()
             // In .minimal mode, skip expensive (~14ms) PMP firmware IPC when SMC PPMR or Energy Model CPU
-            // is available so background polling completes in ~2ms with <0.5% CPU while preserving live wattage.
+            // is available so background polling completes in ~2–3ms with <0.5% CPU while preserving live wattage.
             let includePMPEnergy = (detail != .minimal) || !(smcReader.hasSocPowerRail || ioReportReader.hasEnergyModelCPU)
             let ioReport = ioReportReader.sample(includePMPEnergy: includePMPEnergy)
-            let battery = batteryReader.read()
+            let battery = batteryReader.read(includeNotes: detail == .full)
             let smc: SMCAndThermalSnapshot
             switch detail {
             case .minimal:
@@ -167,7 +183,7 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
             let sysAndProc: SystemAndProcessSnapshot
             switch detail {
             case .minimal:
-                // Pure background: skip proc_listpids, 460x proc_pid_rusage, NSRunningApplication, and IOAccelerator
+                // Pure background: ProcessAndSystemReader is nil (never instantiated in resident agent)
                 sysAndProc = SystemAndProcessSnapshot(
                     cpuUsagePercent: 0,
                     gpuUsagePercent: 0,
@@ -179,15 +195,17 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
                     notes: []
                 )
             case .popover:
+                let reader = ensureProcessReaderLocked()
                 let attributableWatts = max(cpuWatts + gpuWatts * 0.35, socPackageWatts * 0.65)
-                sysAndProc = processReader.sample(
+                sysAndProc = reader.sample(
                     attributableWatts: attributableWatts,
                     maxProcesses: 5,
                     includeGPU: false
                 )
             case .full:
+                let reader = ensureProcessReaderLocked()
                 let attributableWatts = max(cpuWatts + gpuWatts * 0.35, socPackageWatts * 0.65)
-                sysAndProc = processReader.sample(
+                sysAndProc = reader.sample(
                     attributableWatts: attributableWatts,
                     maxProcesses: 25,
                     includeGPU: true
@@ -253,5 +271,14 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
                 backendStatus: backendStatus
             )
         }
+    }
+
+    private func ensureProcessReaderLocked() -> ProcessAndSystemReader {
+        if let existing = processReader {
+            return existing
+        }
+        let created = ProcessAndSystemReader(coreCount: hardwareProfile.totalCores)
+        processReader = created
+        return created
     }
 }

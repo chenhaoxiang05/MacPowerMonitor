@@ -10,7 +10,7 @@
 [![Rootless](https://img.shields.io/badge/Rootless-%E6%97%A0%E9%9C%80%20sudo-34C759)](#核心特性)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[核心特性](#核心特性) • [后台性能表现](#后台性能表现v110) • [界面预览](#界面预览) • [下载与安装](#下载与安装) • [从源码构建](#从源码构建) • [架构概览](#架构概览) • [开源协议](#开源协议)
+[核心特性](#核心特性) • [后台性能表现](#后台性能表现v120) • [界面预览](#界面预览) • [下载与安装](#下载与安装) • [从源码构建](#从源码构建) • [架构概览](#架构概览) • [开源协议](#开源协议)
 
 </div>
 
@@ -32,30 +32,35 @@
   - **MacBook 电池模式**：完整监测电池电量、充放电净功率、循环次数、健康度、适配器握手规格与续航估算。
 - **🌡️ 硬件温度阵列与散热监测（`AppleSMC`）**：读取多路 SoC / CPU / GPU / 主板温度探头（峰值与均值）、系统热状态以及实时风扇转速（RPM）。
 - **📊 GPU 负载与进程能耗归因（`IOAccelerator` + `libproc`）**：监控 GPU 综合/渲染器/分块器利用率与显存占用，并结合 CPU/GPU 时间片估算当前高能耗进程排行。
-- **📍 轻量状态栏常驻模式（`MenuBarExtra`）**：顶部菜单栏实时展示整机功耗，支持 4 种显示样式（图标 + 整机功耗 / 仅整机功耗 / 整机与 SoC 功耗 / 仅图标），点击弹出精简实时概览面板；关闭主窗口后自动切换为轻量 `.accessory` 状态栏常驻模式，继续记录会话能耗（Wh）且不干扰 Dock。
-- **🚀 极低后台资源占用（`v1.1.0` 分级采样引擎）**：自动感知主窗口与弹出面板的可见/遮挡状态，在纯后台自动切换至 `.minimal` 采样模式（单次采样仅 ~4 ms）、暂停隐藏视图重绘并释放图形缓存，将历史采样压缩为轻量标量 `PowerHistoryPoint`（1,800 点仅占 `< 0.3 MB`），后台 CPU 降至 **~1%**、图形显存占用降低 **88%**、长时运行零内存泄漏。
+- **📍 纯 AppKit 极轻状态栏常驻（`v1.2.0` 双进程分离架构）**：单一 `.app` 应用包内分离为**纯 AppKit 状态栏常驻 Agent**（`NSStatusItem` + 原生 `NSMenu` + CoreGraphics 矢量闪电图标，**零链接** `SwiftUI` / `Charts` / `Metal` / `CoreSVG`）与**按需启动的 SwiftUI 主面板 Helper**（`MacPowerMonitorDashboard.app`）。关闭主窗口即刻彻底退出 Dashboard 进程并交由 macOS **100% 回收**所有图表、显存与堆碎片内存，后台常驻仅占 **~14.9 MiB** 物理内存与 **0.1%–0.5% CPU**！
+- **🚀 无缝跨进程会话接力与分级采样**：纯后台常驻进程持续以 `.minimal` 极简模式（单次采样 `~4 ms`）维护 30 分钟标量历史曲线（`PowerHistoryPoint`）与精确 Wh 积分；打开或关闭主面板时通过 `AgentSessionBridge` 原子快照无感同步历史曲线、会话统计与电费配置，长时运行零内存泄漏。
 - **📈 交互式实时功耗曲线（`Swift Charts`）**：支持 `1 / 5 / 15 / 30 分钟` 时间窗口、`0.5s / 1s / 2s / 5s` 采样间隔，支持曲线悬停精确读数与图例按需开关（最多缓存 1,800 条历史采样）。
 - **💰 会话能耗统计与电费估算**：采用梯形法实时积分累计耗电量（`Wh` / `kWh`），支持自定义币种（`¥` / `$` / `€` / `HK$` / `NT$`）与电价、自动推算 24 小时持续运行耗电与费用，并提供可调阈值的高功耗预警横幅。
 - **📁 一键导出结构化数据**：支持将历史采样与会话统计导出为标准 **CSV** 或包含硬件档案的 **JSON** 文件，便于后续性能基准测试与数据分析。
 
 ---
 
-## 后台性能表现（v1.1.0）
+## 后台性能表现（v1.2.0）
 
-`v1.1.0` 针对长时间状态栏常驻场景进行了深度内存与 CPU 优化：引入三级按需遥测（`.minimal` / `.popover` / `.full`）、纯标量轻量历史缓存（`PowerHistoryPoint`）、后台零 `objectWillChange` 静默缓冲、窗口关闭自动切换 `.accessory` 状态栏常驻模式，以及隐藏窗口自动销毁 Metal / `IOSurface` 图形层与图标缓存。
+在单进程 SwiftUI 应用中，只要打开过一次主窗口，macOS 就会永久保留 `SwiftUI` / `Swift Charts` / `Metal` / `CoreSVG` 运行时元数据与内存碎片（即便关闭窗口仍可能残留 58–110+ MiB）。`v1.2.0` 在**同一个 `MacPowerMonitor.app` 应用包内**彻底重构为**双进程极轻常驻架构**：
 
-以下为 Apple Silicon 实机（默认 `1.0s` 采样间隔，连续运行 90 秒）实测对比：
+1. **外层常驻进程 `MacPowerMonitor`（`LSUIElement = true`）**：纯 AppKit + `MacPowerMonitorTelemetry`（完全剥离 `SwiftUI` / `Charts` / `Metal` / `CoreSVG` 链接），在顶部菜单栏实时显示瓦数与原生下拉菜单，持续记录 30 分钟曲线与 Wh 能耗积分。
+2. **内嵌按需主面板 `Contents/Helpers/MacPowerMonitorDashboard.app`（`LSUIElement = false`）**：点击菜单栏「打开主面板」时按需拉起，自动载入常驻进程的历史快照与完整 Swift Charts 仪表盘；关闭主窗口（`⌘W` 或点击关闭按钮）时原子回写快照并**完全退出进程**，让 macOS 立即释放 100% 的 UI / 图形 / 堆碎片内存。
 
-| 指标 | v1.0.0 隐藏窗口（90s） | v1.1.0 隐藏窗口 `⌘H`（90s） | v1.1.0 关闭主窗口 / 仅状态栏常驻（90s） |
+以下为 Apple Silicon 实机（默认 `1.0s` 采样间隔，打开主面板 → 关闭主面板后连续监测 90 秒以上）三版本实测对比：
+
+| 指标 | v1.0.0 隐藏窗口（90s） | v1.1.0 单进程（关窗 90s / 15 分钟实测） | **v1.2.0 纯 AppKit 常驻（关窗后 90s+）** |
 | :--- | ---: | ---: | ---: |
-| **窗口与运行策略** | `onscreen=0`, `regular` | `onscreen=0`, `regular` | `windows=0`, **`accessory`** |
-| **物理内存占用（活动监视器）** | `86.7 MiB`（`+2.25 MiB`/分） | **`69.8 MiB`**（`-19%`，平稳） | **`58.0 MiB`**（**`-33%`**，30 分钟内平稳无增长） |
-| **图形与窗口显存（`IOSurface` / GPU / CA）** | `28.5 MB`（`8.9 MB` IOSurface） | **`3.95 MB`**（`0 B` IOSurface，**`-86%`**） | **`3.55 MB`**（`0 B` IOSurface，**`-88%`**） |
-| **后台 CPU 占用（`top` 1s / `ps` 均值）** | `13.2%–14.2%` / `4.5%` | **`1.7%–2.4%`** / **`0.3%–0.5%`** | **`0.7%–1.5%`**（**约降低 13 倍**） |
-| **单次采样耗时（`.minimal` vs `.full`）** | `~35 ms` | **`3.9–4.5 ms`** vs `36.7 ms` | **`3.9–4.5 ms`**（**快约 8–9 倍**） |
-| **内存泄漏检测（`leaks` @ 90s）** | `0 leaks (0 B)` | **`0 leaks (0 B)`** | **`0 leaks (0 B)`** |
+| **后台常驻进程** | 1 个 SwiftUI 进程（`regular`） | 1 个 SwiftUI 进程（`accessory`） | **1 个纯 AppKit Agent（`accessory`，主面板已退出）** |
+| **物理内存占用（活动监视器）** | `86.7 MiB`（峰值 `111.1`） | `58.0 MiB` / `110.6 MiB`（峰值 `148.1`） | **`14.9 MiB`**（峰值 **`15.1 MiB`**，较 v1.0 **`-83%`** / 较 v1.1 实测 **`-87%`**） |
+| **常驻集内存 `RSS`（`ps`）** | `140.6 MiB` | `145.1 MiB` | **`42.7 MiB`**（**`-70%`**） |
+| **活跃堆内存（Malloc Allocated）** | `33.9 MB` / `219k` 节点 | `23.7 MB` / `145k` 节点 | **`5.64 MB`** / **`29.6k`** 节点（**`-83%`**） |
+| **图形与显存（`IOSurface` / GPU / CA）** | `28.5 MB`（`8.9 MB` IOSurface） | `3.55 MB`（`0 B` IOSurface） | **`0.13 MB`**（`0 B` IOSurface，`112 KB` CA，`16 KB` IOAccel） |
+| **常驻进程链接 UI 框架（`otool -L`）** | SwiftUI, Charts, Metal, CoreSVG | SwiftUI, Charts, Metal, CoreSVG | **零链接**（仅 AppKit / CoreGraphics / IOKit / Foundation） |
+| **后台 CPU 占用（`top` 1s / `ps` 均值）** | `13.2%–14.2%` / `4.5%` | `0.7%–1.5%` / `1.0%–3.5%` | **`0.2%–0.9%`** / **`0.1%–0.5%`** |
+| **内存泄漏检测（`leaks`）** | `0 leaks (0 B)` | `0 leaks (0 B)` | **`0 leaks (0 B)`** |
 
-> 完整 1,800 条历史采样（30 分钟 @ 1s）仅占用 `< 0.3 MB` 内存；关闭主窗口进入状态栏常驻后，电费统计、Wh 积分与实时曲线缓冲均在后台持续无感更新，重新打开主窗口或弹出面板时瞬时刷新。
+> 关窗后常驻进程物理内存稳定在 `14.25 → 14.86 MiB` 几乎零增长；随时重新打开主面板即可无缝衔接全部后台历史曲线与累计耗电（Wh）。
 
 ---
 
@@ -79,9 +84,9 @@
 
 ### 方式一：通过 GitHub Releases 下载预编译安装包（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/chenhaoxiang05/MacPowerMonitor/releases) 页面，下载最新版本的安装包（当前最新：`v1.1.0`）：
-   - **`MacPowerMonitor-1.1.0-arm64.dmg`**：标准 macOS 磁盘映像安装包（推荐）
-   - **`MacPowerMonitor-1.1.0-arm64.zip`**：绿色便携压缩包
+1. 前往 [GitHub Releases](https://github.com/chenhaoxiang05/MacPowerMonitor/releases) 页面，下载最新版本的安装包（当前最新：`v1.2.0`）：
+   - **`MacPowerMonitor-1.2.0-arm64.dmg`**：标准 macOS 磁盘映像安装包（推荐）
+   - **`MacPowerMonitor-1.2.0-arm64.zip`**：绿色便携压缩包
    - **`SHA256SUMS.txt`**：安装包 SHA-256 校验文件
 2. **安装步骤**：
    - 使用 `.dmg`：双击打开映像文件，将 **`MacPowerMonitor.app`** 拖入右侧的 **`Applications`**（应用程序）文件夹即可。
@@ -151,41 +156,49 @@ swift test
 
 ## 架构概览
 
-项目基于 Swift Package Manager 构建，采用清晰的双 Target 分层设计（`MacPowerMonitorCore` 核心库 + `MacPowerMonitor` 可执行应用），零第三方依赖：
+项目基于 Swift Package Manager 构建，采用清晰的**四 Target + 双进程**分层架构（零第三方依赖）：底层遥测库 `MacPowerMonitorTelemetry` 彻底剥离 `AppKit` / `SwiftUI`，供外层纯 AppKit 菜单栏常驻进程直接复用；内嵌 `MacPowerMonitorDashboard.app` 按需承载完整 SwiftUI + Swift Charts 主界面：
 
 ```text
 MacPowerMonitor/
-├── Package.swift                                  # Swift 6 Package 定义（零外部依赖）
+├── Package.swift                                  # Swift 6 Package 定义（4 Products，零外部依赖）
 ├── Resources/
-│   └── Info.plist                                 # macOS 应用元数据配置
+│   ├── Info.plist                                 # 外层常驻 Agent 元数据（LSUIElement = true）
+│   └── DashboardInfo.plist                        # 内嵌主面板 Helper 元数据（LSUIElement = false）
 ├── scripts/
-│   ├── build_app.sh                               # Release 编译、图标生成与 .app 组装脚本
+│   ├── build_app.sh                               # 双可执行构建、otool 链接校验、嵌套 .app 组装与签名
 │   └── package_release.sh                         # DMG / ZIP 打包与 SHA-256 校验生成脚本
 ├── Sources/
-│   ├── MacPowerMonitor/
-│   │   └── MacPowerMonitorApp.swift               # App 入口、主窗口、快捷键与 MenuBarExtra
-│   └── MacPowerMonitorCore/
-│       ├── Models/
-│       │   └── PowerModels.swift                  # 功耗样本、硬件档案、电源与会话统计模型
-│       ├── Telemetry/
-│       │   ├── PowerTelemetryEngine.swift         # 多源遥测汇总与零重复计算对账引擎
-│       │   ├── IOReportPowerReader.swift          # IOReport SoC CPU/GPU/ANE/DRAM 功耗采集
-│       │   ├── BatteryAndWallPowerReader.swift    # AppleSmartBattery & PowerTelemetryData 采集
-│       │   ├── SMCAndThermalReader.swift          # AppleSMC 功率轨、温度探头与风扇采集
-│       │   └── ProcessAndSystemReader.swift       # IOAccelerator GPU 负载与进程能耗归因
-│       ├── Services/
-│       │   ├── PowerMonitorStore.swift            # 响应式状态管理、环形历史缓存与统计积分
-│       │   └── ExportService.swift                # CSV / JSON 格式化与 NSSavePanel 导出
-│       └── Views/
-│           ├── MainDashboardView.swift            # 侧边栏导航主视图与高功耗预警横幅
-│           ├── OverviewView.swift                 # 实时总览卡片、Swift Charts 曲线与子系统拆解
-│           ├── ProcessEnergyView.swift            # 进程能耗排行视图
-│           ├── HardwareDetailsView.swift          # 芯片档案、电源电气详情与温度传感器阵列
-│           ├── SessionSettingsView.swift          # 会话统计、电费参数与菜单栏样式设置
-│           ├── MenuBarPopoverView.swift           # 状态栏快捷弹出面板
-│           └── Components/PowerDesignSystem.swift # 原生视觉样式与组件系统
+│   ├── MacPowerMonitorTelemetry/                  # 无 AppKit / SwiftUI 依赖的核心遥测与模型库
+│   │   ├── Models/
+│   │   │   └── PowerModels.swift                  # 功耗样本、轻量 PowerHistoryPoint 与硬件模型
+│   │   ├── Telemetry/
+│   │   │   ├── PowerTelemetryEngine.swift         # 三级按需采样（.minimal/.popover/.full）与对账引擎
+│   │   │   ├── IOReportPowerReader.swift          # IOReport SoC CPU/GPU/ANE/DRAM 功耗采集
+│   │   │   ├── BatteryAndWallPowerReader.swift    # AppleSmartBattery & PowerTelemetryData 采集
+│   │   │   ├── SMCAndThermalReader.swift          # AppleSMC 功率轨、温度探头与风扇采集
+│   │   │   └── ProcessAndSystemReader.swift       # 无 AppKit 的 IOAccelerator GPU 与进程归因
+│   │   ├── IPC/
+│   │   │   └── AgentSessionBridge.swift           # 双进程原子快照（历史/Wh 积分）与分布式通知同步
+│   │   └── Services/
+│   │       └── ExportService.swift                # 纯数据层 CSV / JSON 格式化导出
+│   ├── MacPowerMonitorAgent/
+│   │   └── main.swift                             # 纯 AppKit 状态栏常驻进程（NSStatusItem + NSMenu）
+│   ├── MacPowerMonitorCore/                       # SwiftUI 主界面状态与视图库
+│   │   ├── Services/
+│   │   │   ├── PowerMonitorStore.swift            # 响应式状态管理、环形历史缓存与跨进程同步
+│   │   │   └── ExportPanelService.swift           # NSSavePanel 原生导出面板封装
+│   │   └── Views/
+│   │       ├── MainDashboardView.swift            # 侧边栏导航主视图与高功耗预警横幅
+│   │       ├── OverviewView.swift                 # 实时总览卡片、Swift Charts 曲线与子系统拆解
+│   │       ├── ProcessEnergyView.swift            # 进程能耗排行视图
+│   │       ├── HardwareDetailsView.swift          # 芯片档案、电源电气详情与温度传感器阵列
+│   │       ├── SessionSettingsView.swift          # 会话统计、电费参数与菜单栏样式设置
+│   │       ├── MenuBarPopoverView.swift           # 快捷实时概览视图组件
+│   │       └── Components/PowerDesignSystem.swift # 原生视觉样式与图标缓存组件
+│   └── MacPowerMonitorDashboard/
+│       └── MacPowerMonitorDashboardApp.swift      # 按需启动的 SwiftUI 主面板 Helper（关窗即退出释放内存）
 ├── Tests/
-│   └── MacPowerMonitorTests/                      # 模型、状态机、导出与实时遥测测试套件
+│   └── MacPowerMonitorTests/                      # 26 项模型、桥接、状态机、导出与实时遥测测试
 └── docs/
     └── screenshots/                               # 应用界面预览截图
 ```

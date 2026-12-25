@@ -1,6 +1,5 @@
 import Foundation
 import IOKit
-import AppKit
 import Darwin
 
 internal struct SystemAndProcessSnapshot: Sendable {
@@ -40,12 +39,21 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         let iconPath: String?
     }
 
+    private struct BundleMetadata {
+        let displayName: String?
+        let bundleIdentifier: String?
+    }
+
+    private static let maxBundleCacheEntries = 128
+    private static let maxProcMetaCacheEntries = 256
+
     private let lock = NSLock()
     private let coreCount: Int
     private let machTicksToSeconds: Double
     private var prevCPUTicks: [CPUTicks] = []
     private var prevProcUsage: [pid_t: ProcUsageRecord] = [:]
     private var procMetaCache: [pid_t: ProcMetadata] = [:]
+    private var bundleMetaCache: [String: BundleMetadata] = [:]
     private var lastCPUPercent: Double = 0
 
     init(coreCount: Int) {
@@ -57,14 +65,14 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         } else {
             self.machTicksToSeconds = 1.0 / 1_000_000_000.0
         }
-        // Capture initial baselines so the very first sample yields real deltas
+        // Capture initial baselines so the first active sample yields real deltas
         lock.lock()
         prevCPUTicks = readRawCPUTicks()
         _ = snapshotProcessUsageLocked(attributableWatts: 0, collectMetadata: false)
         lock.unlock()
     }
 
-    // MARK: - Hardware Profile
+    // MARK: - Hardware Profile (Pure sysctl, zero instance state required)
 
     static func readHardwareProfile() -> HardwareProfile {
         let chipName = sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
@@ -95,12 +103,14 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         )
     }
 
-    /// Releases cached per-process delta baselines and metadata when entering `.minimal` background mode
+    /// Releases cached per-process delta baselines and bundle metadata when entering `.minimal` background mode
     /// so heap pages can be reclaimed immediately and returning to `.popover`/`.full` starts with zero stale deltas.
     func resetCaches() {
         lock.lock()
         prevProcUsage.removeAll(keepingCapacity: false)
         procMetaCache.removeAll(keepingCapacity: false)
+        bundleMetaCache.removeAll(keepingCapacity: false)
+        prevCPUTicks.removeAll(keepingCapacity: false)
         lock.unlock()
     }
 
@@ -257,7 +267,7 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         return snapshot
     }
 
-    // MARK: - Top Energy Processes (proc_listpids + proc_pid_rusage)
+    // MARK: - Top Energy Processes (proc_listpids + proc_pid_rusage, 100% AppKit-free)
 
     private struct RawProcessEntry {
         let pid: pid_t
@@ -413,6 +423,7 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         return results
     }
 
+    // Pure Foundation metadata lookup: proc_pidpath + cached Info.plist parsing (ZERO AppKit / NSBundle retention)
     private func resolveMetadataLocked(pid: pid_t) -> ProcMetadata {
         if let cached = procMetaCache[pid] {
             return cached
@@ -422,28 +433,29 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
         var bundleId: String?
         var iconPath: String?
 
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            if let locName = app.localizedName, !locName.isEmpty {
-                name = locName
-            }
-            bundleId = app.bundleIdentifier
-            if let bundleURL = app.bundleURL {
-                iconPath = bundleURL.path
-            } else if let execURL = app.executableURL {
-                iconPath = execURL.path
-            }
-        }
-
-        // Resolve executable path via proc_pidpath
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
         if pathLen > 0 {
             let execPath = Self.decodeCString(pathBuf)
-            if iconPath == nil {
-                iconPath = Self.extractAppBundlePath(from: execPath) ?? execPath
+            let outermostApp = Self.extractOutermostAppBundlePath(from: execPath)
+            let innermostBundle = Self.extractInnermostBundlePath(from: execPath)
+
+            // Prefer the outermost .app bundle for the displayed app icon so helper binaries inherit the parent app icon
+            iconPath = outermostApp ?? innermostBundle ?? execPath
+
+            if let bundlePath = innermostBundle {
+                let bMeta = loadBundleMetadataLocked(bundlePath: bundlePath)
+                bundleId = bMeta.bundleIdentifier
+                if let displayName = bMeta.displayName, !displayName.isEmpty {
+                    name = displayName
+                }
             }
-            if name == nil {
-                name = URL(fileURLWithPath: execPath).lastPathComponent
+
+            if name == nil || name?.isEmpty == true {
+                let execName = URL(fileURLWithPath: execPath).lastPathComponent
+                if !execName.isEmpty {
+                    name = execName
+                }
             }
         }
 
@@ -463,13 +475,87 @@ internal final class ProcessAndSystemReader: @unchecked Sendable {
             bundleIdentifier: bundleId,
             iconPath: iconPath
         )
+
+        if procMetaCache.count >= Self.maxProcMetaCacheEntries {
+            procMetaCache.removeAll(keepingCapacity: true)
+        }
         procMetaCache[pid] = resolved
         return resolved
     }
 
-    private static func extractAppBundlePath(from execPath: String) -> String? {
+    private func loadBundleMetadataLocked(bundlePath: String) -> BundleMetadata {
+        if let cached = bundleMetaCache[bundlePath] {
+            return cached
+        }
+
+        let meta = autoreleasepool { () -> BundleMetadata in
+            let plistPath = bundlePath + "/Contents/Info.plist"
+            var displayName: String?
+            var bundleIdentifier: String?
+
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath), options: .mappedIfSafe),
+               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                bundleIdentifier = plist["CFBundleIdentifier"] as? String
+                if let dn = plist["CFBundleDisplayName"] as? String, !dn.isEmpty {
+                    displayName = dn
+                } else if let bn = plist["CFBundleName"] as? String, !bn.isEmpty {
+                    displayName = bn
+                }
+            }
+
+            // Check localized Simplified Chinese InfoPlist.strings for top-level macOS apps (e.g., 访达, 微信)
+            // without retaining NSBundle instances in Foundation's global cache.
+            for lproj in ["zh_CN.lproj", "zh-Hans.lproj"] {
+                let stringsPath = bundlePath + "/Contents/Resources/\(lproj)/InfoPlist.strings"
+                if let strData = try? Data(contentsOf: URL(fileURLWithPath: stringsPath), options: .mappedIfSafe),
+                   let localized = try? PropertyListSerialization.propertyList(from: strData, options: [], format: nil) as? [String: Any] {
+                    if let ldn = localized["CFBundleDisplayName"] as? String, !ldn.isEmpty {
+                        displayName = ldn
+                        break
+                    } else if let lbn = localized["CFBundleName"] as? String, !lbn.isEmpty {
+                        displayName = lbn
+                        break
+                    }
+                }
+            }
+
+            if displayName == nil || displayName?.isEmpty == true {
+                let last = URL(fileURLWithPath: bundlePath).deletingPathExtension().lastPathComponent
+                if !last.isEmpty {
+                    displayName = last
+                }
+            }
+
+            return BundleMetadata(displayName: displayName, bundleIdentifier: bundleIdentifier)
+        }
+
+        if bundleMetaCache.count >= Self.maxBundleCacheEntries {
+            bundleMetaCache.removeAll(keepingCapacity: true)
+        }
+        bundleMetaCache[bundlePath] = meta
+        return meta
+    }
+
+    private static func extractOutermostAppBundlePath(from execPath: String) -> String? {
         guard let range = execPath.range(of: ".app/") else { return nil }
         return String(execPath[..<range.upperBound].dropLast())
+    }
+
+    private static func extractInnermostBundlePath(from execPath: String) -> String? {
+        var bestEnd: String.Index?
+        for marker in [".app/", ".appex/"] {
+            if let range = execPath.range(of: marker, options: .backwards) {
+                if let current = bestEnd {
+                    if range.upperBound > current {
+                        bestEnd = range.upperBound
+                    }
+                } else {
+                    bestEnd = range.upperBound
+                }
+            }
+        }
+        guard let end = bestEnd else { return nil }
+        return String(execPath[..<end].dropLast())
     }
 
     // MARK: - Sysctl & Numeric Helpers

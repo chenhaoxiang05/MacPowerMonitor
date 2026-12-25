@@ -163,4 +163,25 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
         XCTAssertTrue(recoveredFull.backendStatus.ioReportAvailable)
         print(String(format: "[TieredTelemetry] full=%.2fms, avgMinimal=%.2fms", fullMs, avgMinimalMs))
     }
+
+    func testColdMinimalLazyInitAndAppKitFreeProcessResolution() async throws {
+        // Fresh engine that ONLY samples .minimal first (matching pure-AppKit Agent cold start)
+        let engine = PowerTelemetryEngine()
+        let firstMinimal = await engine.sample(detail: .minimal)
+        XCTAssertGreaterThan(firstMinimal.totalSystemWatts, 2.0)
+        XCTAssertGreaterThan(firstMinimal.socPackageWatts, 0.0)
+        XCTAssertTrue(firstMinimal.topProcesses.isEmpty)
+        XCTAssertTrue(firstMinimal.temperatures.isEmpty)
+        XCTAssertTrue(firstMinimal.fans.isEmpty)
+
+        // Now lazily trigger .full -> AppKit-free ProcessAndSystemReader must resolve real process names & bundle paths
+        _ = await engine.sample(detail: .full)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let full = await engine.sample(detail: .full)
+        XCTAssertFalse(full.topProcesses.isEmpty)
+        for proc in full.topProcesses {
+            XCTAssertGreaterThan(proc.pid, 0)
+            XCTAssertFalse(proc.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
 }

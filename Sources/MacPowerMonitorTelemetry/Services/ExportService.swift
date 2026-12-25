@@ -1,6 +1,4 @@
-import AppKit
 import Foundation
-import UniformTypeIdentifiers
 
 public enum ExportService {
     public struct ExportPayload: Codable, Sendable {
@@ -121,58 +119,14 @@ public enum ExportService {
         )
     }
 
-    @MainActor
-    public static func saveCSVWithPanel(samples: [PowerHistoryPoint]) throws -> URL? {
-        let panel = NSSavePanel()
-        panel.title = "导出功耗记录 (CSV)"
-        panel.prompt = "导出"
-        panel.nameFieldStringValue = defaultFilename(extension: "csv")
-        panel.allowedContentTypes = [.commaSeparatedText]
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return nil
-        }
-
-        let csv = generateCSV(samples: samples)
-        try csv.write(to: url, atomically: true, encoding: .utf8)
-        return url
-    }
-
-    @MainActor
-    public static func saveJSONWithPanel(
-        samples: [PowerHistoryPoint],
-        hardwareProfile: HardwareProfile,
-        sessionStats: SessionStats
-    ) throws -> URL? {
-        let panel = NSSavePanel()
-        panel.title = "导出功耗记录 (JSON)"
-        panel.prompt = "导出"
-        panel.nameFieldStringValue = defaultFilename(extension: "json")
-        panel.allowedContentTypes = [.json]
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return nil
-        }
-
-        let data = try generateJSON(
-            samples: samples,
-            hardwareProfile: hardwareProfile,
-            sessionStats: sessionStats
-        )
-        try data.write(to: url, options: .atomic)
-        return url
-    }
-
-    // MARK: - Private Helpers
-
-    private static func defaultFilename(extension ext: String) -> String {
+    public static func defaultExportFilename(extension ext: String) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return "MacPowerMonitor-\(formatter.string(from: Date())).\(ext)"
     }
+
+    // MARK: - Private Helpers
 
     private static func formatDecimal(_ value: Double, digits: Int) -> String {
         guard value.isFinite else { return "0" }

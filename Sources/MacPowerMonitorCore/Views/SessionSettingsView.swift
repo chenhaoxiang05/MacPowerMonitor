@@ -159,7 +159,9 @@ struct SessionSettingsView: View {
                     subtitle: "调整刷新精度与顶部状态栏呈现样式",
                     systemImage: "slider.horizontal.3",
                     tint: PowerPalette.socPackage
-                )
+                ) {
+                    StatusBadge("极轻常驻", tint: .green, systemImage: "leaf.fill")
+                }
 
                 // Sampling Interval
                 VStack(alignment: .leading, spacing: 7) {
@@ -242,6 +244,36 @@ struct SessionSettingsView: View {
                     }
                     .pickerStyle(.radioGroup)
                     .labelsHidden()
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "leaf.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.green)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("极轻常驻架构")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                StatusBadge("自动释放内存", tint: .green)
+                            }
+                            Text("关闭主窗口后自动释放全部图表与界面内存，仅保留极轻原生菜单栏常驻进程持续采样。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.green.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(Color.green.opacity(0.18), lineWidth: 0.75)
+                    )
                 }
             }
         }
