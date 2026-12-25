@@ -153,10 +153,10 @@ struct SessionSettingsView: View {
 
     private var samplingAndMenuBarCard: some View {
         PowerCard(fillHeight: true) {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 13) {
                 SectionHeader(
                     title: "采样与菜单栏显示",
-                    subtitle: "调整刷新精度与顶部状态栏呈现样式",
+                    subtitle: "调整刷新精度、后台自启与状态栏样式",
                     systemImage: "slider.horizontal.3",
                     tint: PowerPalette.socPackage
                 ) {
@@ -164,7 +164,7 @@ struct SessionSettingsView: View {
                 }
 
                 // Sampling Interval
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("采样间隔")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -189,7 +189,7 @@ struct SessionSettingsView: View {
                 Divider()
 
                 // Chart Window
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("图表默认时间窗口")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -210,8 +210,23 @@ struct SessionSettingsView: View {
 
                 Divider()
 
+                // Launch at Login (Opt-in Background Resident)
+                Toggle(isOn: $store.launchAtLoginEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("开机自动后台启动")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("登录 macOS 时以极轻纯菜单栏模式自动在后台启动，不弹出主窗口")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Divider()
+
                 // Menu Bar Style + Live Preview
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("菜单栏显示样式")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -237,20 +252,49 @@ struct SessionSettingsView: View {
                         .help("实时菜单栏显示预览")
                     }
 
-                    Picker("菜单栏样式", selection: $store.menuBarDisplayMode) {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                        spacing: 7
+                    ) {
                         ForEach(MenuBarDisplayMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
+                            let isSelected = store.menuBarDisplayMode == mode
+                            Button {
+                                store.menuBarDisplayMode = mode
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(isSelected ? PowerPalette.systemTotal : .secondary)
+                                    Text(mode.label)
+                                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isSelected ? PowerPalette.systemTotal.opacity(0.11) : PowerPalette.subtleFill)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(
+                                            isSelected ? PowerPalette.systemTotal.opacity(0.35) : PowerPalette.hairlineBorder,
+                                            lineWidth: 0.9
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .pickerStyle(.radioGroup)
-                    .labelsHidden()
 
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "leaf.fill")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.green)
                             .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             HStack(spacing: 6) {
                                 Text("极轻常驻架构")
                                     .font(.system(size: 11.5, weight: .semibold))
@@ -264,7 +308,7 @@ struct SessionSettingsView: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8.5)
+                    .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)

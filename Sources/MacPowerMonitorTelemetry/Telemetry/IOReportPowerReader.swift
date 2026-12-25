@@ -127,6 +127,20 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         return pmpEnergySub?.lastSample == nil
     }
 
+    /// Resets previous sample baselines (called after Mac sleep/wake so the next sample never produces a stale delta).
+    func resetBaseline() {
+        lock.lock()
+        defer { lock.unlock() }
+        autoreleasepool {
+            energyModelSub?.lastSample = nil
+            energyModelSub?.lastTimestampNs = 0
+            pmpEnergySub?.lastSample = nil
+            pmpEnergySub?.lastTimestampNs = 0
+            lastValidSnapshot = nil
+            captureBaselineLocked()
+        }
+    }
+
     /// Lazily creates the PMP Energy subscription and captures its initial baseline (called only for `.popover`/`.full`).
     func preparePMPBaseline() {
         lock.lock()
@@ -135,14 +149,14 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         ensurePMPSubscriptionAndBaselineLocked(sym: sym)
     }
 
-    func sample(includePMPEnergy: Bool = true) -> IOReportPowerSnapshot {
+    func sample(includePMPEnergy: Bool = true, includeMetadata: Bool = true) -> IOReportPowerSnapshot {
         lock.lock()
         defer { lock.unlock() }
 
         guard let sym = symbols, (energyModelSub != nil || pmpEnergySub != nil || includePMPEnergy) else {
             return IOReportPowerSnapshot(
                 available: false,
-                channelsSummary: "不可用",
+                channelsSummary: includeMetadata ? "不可用" : "",
                 cpuWatts: 0,
                 gpuWatts: 0,
                 aneWatts: 0,
@@ -154,11 +168,11 @@ internal final class IOReportPowerReader: @unchecked Sendable {
                 hasEnergyModelANE: false,
                 hasEnergyModelDRAM: false,
                 hasPMPEnergy: false,
-                notes: initNotes.isEmpty ? ["libIOReport.dylib 未加载"] : initNotes
+                notes: includeMetadata ? (initNotes.isEmpty ? ["libIOReport.dylib 未加载"] : initNotes) : []
             )
         }
 
-        let emResult = sampleEnergyModelLocked(sym: sym)
+        let emResult = sampleEnergyModelLocked(sym: sym, collectMetadata: includeMetadata)
         if emResult.hasCPU {
             energyModelHasCPUDetected = true
         }
@@ -189,10 +203,14 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         var cpuClusters: [String: Double] = [:]
         if emResult.hasCPU {
             cpuWatts = emResult.cpuWatts
-            cpuClusters = emResult.cpuClusters
+            if includeMetadata {
+                cpuClusters = emResult.cpuClusters
+            }
         } else if pmpResult.hasCPU {
             cpuWatts = pmpResult.cpuWatts
-            cpuClusters = pmpResult.cpuClusters
+            if includeMetadata {
+                cpuClusters = pmpResult.cpuClusters
+            }
         }
 
         var gpuWatts = 0.0
@@ -211,19 +229,26 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         let dramWatts = emResult.dramWatts
         let otherSocWatts = emResult.otherSocWatts
 
-        var summaryParts: [String] = []
-        if !emResult.channelTags.isEmpty {
-            summaryParts.append("Energy Model (\(emResult.channelTags.joined(separator: ", ")))")
+        let summary: String
+        var notes: [String] = []
+        if includeMetadata {
+            var summaryParts: [String] = []
+            if !emResult.channelTags.isEmpty {
+                summaryParts.append("Energy Model (\(emResult.channelTags.joined(separator: ", ")))")
+            }
+            if !pmpResult.channelTags.isEmpty {
+                summaryParts.append("PMP Energy (\(pmpResult.channelTags.joined(separator: ", ")))")
+            }
+            summary = summaryParts.isEmpty ? "已连接" : summaryParts.joined(separator: " + ")
+            notes = initNotes
+            if !emResult.hasCPU && pmpResult.hasCPU {
+                notes.append("CPU 集群功耗来自 IOReport PMP Energy 硬件直方图")
+            }
+        } else {
+            summary = ""
         }
-        if !pmpResult.channelTags.isEmpty {
-            summaryParts.append("PMP Energy (\(pmpResult.channelTags.joined(separator: ", ")))")
-        }
-        let summary = summaryParts.isEmpty ? "已连接" : summaryParts.joined(separator: " + ")
 
-        var notes = initNotes
-        if !emResult.hasCPU && pmpResult.hasCPU {
-            notes.append("CPU 集群功耗来自 IOReport PMP Energy 硬件直方图")
-        }
+        let sanitizedClusters: [String: Double] = cpuClusters.isEmpty ? [:] : cpuClusters.mapValues { sanitizeWatts($0) }
 
         let snapshot = IOReportPowerSnapshot(
             available: true,
@@ -233,7 +258,7 @@ internal final class IOReportPowerReader: @unchecked Sendable {
             aneWatts: sanitizeWatts(aneWatts),
             dramWatts: sanitizeWatts(dramWatts),
             otherSocWatts: sanitizeWatts(otherSocWatts),
-            cpuClusterWatts: cpuClusters.mapValues { sanitizeWatts($0) },
+            cpuClusterWatts: sanitizedClusters,
             hasEnergyModelCPU: emResult.hasCPU,
             hasEnergyModelGPU: emResult.hasGPU,
             hasEnergyModelANE: emResult.hasANE,
@@ -362,7 +387,7 @@ internal final class IOReportPowerReader: @unchecked Sendable {
         var channelTags: [String] = []
     }
 
-    private func sampleEnergyModelLocked(sym: Symbols) -> EnergyModelResult {
+    private func sampleEnergyModelLocked(sym: Symbols, collectMetadata: Bool) -> EnergyModelResult {
         var result = EnergyModelResult()
         guard let state = energyModelSub else { return result }
 
@@ -408,10 +433,27 @@ internal final class IOReportPowerReader: @unchecked Sendable {
             let format = sym.getFormat(item)
             guard format == 1 else { return 0 } // kIOReportFormatSimple
 
-            let name = (sym.getChannelName(item)?.takeUnretainedValue() as String? ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let unit = (sym.getUnitLabel(item)?.takeUnretainedValue() as String? ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawValue = sym.simpleGetInt(item, 0)
-            guard rawValue >= 0, let watts = Self.convertToWatts(rawValue: rawValue, unit: unit, dt: dt) else {
+            guard rawValue >= 0 else { return 0 }
+
+            let rawUnit = sym.getUnitLabel(item)?.takeUnretainedValue() as String? ?? ""
+            let unit = rawUnit.contains(" ") ? rawUnit.trimmingCharacters(in: .whitespacesAndNewlines) : rawUnit
+            guard let watts = Self.convertToWatts(rawValue: rawValue, unit: unit, dt: dt) else {
+                return 0
+            }
+
+            let rawName = sym.getChannelName(item)?.takeUnretainedValue() as String? ?? ""
+            let name = (rawName.first == " " || rawName.last == " ") ? rawName.trimmingCharacters(in: .whitespacesAndNewlines) : rawName
+
+            // Fast path for exact common channel names without allocating .uppercased()
+            if name == "GPU Energy" || name == "GPU" {
+                gpuAggregateWatts = watts
+                if collectMetadata { tags.insert("GPU") }
+                return 0
+            }
+            if name == "CPU Energy" || name == "CPU" {
+                cpuAggregateWatts = watts
+                if collectMetadata { tags.insert("CPU") }
                 return 0
             }
 
@@ -420,14 +462,14 @@ internal final class IOReportPowerReader: @unchecked Sendable {
             // CPU Aggregate
             if upper == "CPU ENERGY" || upper == "CPU" {
                 cpuAggregateWatts = watts
-                tags.insert("CPU")
+                if collectMetadata { tags.insert("CPU") }
                 return 0
             }
 
             // CPU SRAM
             if (upper.contains("CPU") || upper.hasPrefix("ECPU") || upper.hasPrefix("PCPU") || upper.hasPrefix("SCPU") || upper.hasPrefix("EACC") || upper.hasPrefix("PACC")) && upper.contains("SRAM") {
                 cpuSramWatts += watts
-                tags.insert("CPU")
+                if collectMetadata { tags.insert("CPU") }
                 return 0
             }
 
@@ -438,37 +480,37 @@ internal final class IOReportPowerReader: @unchecked Sendable {
                 } else {
                     clusterAggregate[clusterName, default: 0] += watts
                 }
-                tags.insert("CPU")
+                if collectMetadata { tags.insert("CPU") }
                 return 0
             }
 
             // GPU
             if upper == "GPU ENERGY" || upper == "GPU" {
                 gpuAggregateWatts = watts
-                tags.insert("GPU")
+                if collectMetadata { tags.insert("GPU") }
                 return 0
             }
             if upper.contains("GPU") && upper.contains("SRAM") {
                 gpuSramWatts += watts
                 result.hasGPUSRAM = true
-                tags.insert("GPU")
+                if collectMetadata { tags.insert("GPU") }
                 return 0
             }
             if upper.hasPrefix("GPU") && !upper.contains("FILTER") {
                 gpuPerUnitWatts += watts
-                tags.insert("GPU")
+                if collectMetadata { tags.insert("GPU") }
                 return 0
             }
 
             // ANE
             if upper == "ANE" || upper == "ANE ENERGY" {
                 aneAggregateWatts = watts
-                tags.insert("ANE")
+                if collectMetadata { tags.insert("ANE") }
                 return 0
             }
             if upper.hasPrefix("ANE") {
                 anePerUnitWatts += watts
-                tags.insert("ANE")
+                if collectMetadata { tags.insert("ANE") }
                 return 0
             }
 
@@ -476,18 +518,20 @@ internal final class IOReportPowerReader: @unchecked Sendable {
             if upper.contains("DRAM") || upper.hasPrefix("DCS") || upper.hasPrefix("AMCC") {
                 dramWatts += watts
                 result.hasDRAM = true
-                tags.insert("DRAM")
+                if collectMetadata { tags.insert("DRAM") }
                 return 0
             }
 
             // Other SoC / PCIe / Display / Media
             otherSocWatts += watts
-            if upper.contains("PCIE") || upper.contains("APCIEC") {
-                tags.insert("PCIe")
-            } else if upper.contains("DISP") {
-                tags.insert("Display")
-            } else {
-                tags.insert("SoC")
+            if collectMetadata {
+                if upper.contains("PCIE") || upper.contains("APCIEC") {
+                    tags.insert("PCIe")
+                } else if upper.contains("DISP") {
+                    tags.insert("Display")
+                } else {
+                    tags.insert("SoC")
+                }
             }
             return 0
         }

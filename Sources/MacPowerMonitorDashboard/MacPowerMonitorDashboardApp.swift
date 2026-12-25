@@ -38,6 +38,7 @@ final class DashboardWindowCoordinator: ObservableObject {
     weak var mainWindow: NSWindow?
     private nonisolated(unsafe) var windowTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var ipcTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceTokens: [NSObjectProtocol] = []
     private weak var boundStore: PowerMonitorStore?
     private var lockVisibleForCapture = false
     private var didFlushForExit = false
@@ -138,6 +139,9 @@ final class DashboardWindowCoordinator: ObservableObject {
         if ipcTokens.isEmpty && !lockVisibleForCapture {
             setupIPCObservers()
         }
+        if workspaceTokens.isEmpty && !lockVisibleForCapture {
+            setupWorkspaceSleepObservers()
+        }
 
         syncVisibility()
     }
@@ -213,6 +217,32 @@ final class DashboardWindowCoordinator: ObservableObject {
         )
     }
 
+    private func setupWorkspaceSleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceTokens.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.boundStore?.handleSystemWillSleep()
+                }
+            }
+        )
+        workspaceTokens.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.boundStore?.handleSystemDidWake()
+                }
+            }
+        )
+    }
+
     private func syncVisibility() {
         if lockVisibleForCapture {
             boundStore?.setMainWindowVisible(true)
@@ -246,6 +276,10 @@ final class DashboardWindowCoordinator: ObservableObject {
         let distCenter = DistributedNotificationCenter.default()
         for token in ipcTokens {
             distCenter.removeObserver(token)
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for token in workspaceTokens {
+            wsCenter.removeObserver(token)
         }
     }
 }

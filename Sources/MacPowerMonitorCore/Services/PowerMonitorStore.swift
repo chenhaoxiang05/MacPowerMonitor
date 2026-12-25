@@ -53,6 +53,9 @@ public final class PowerMonitorStore: ObservableObject {
 
     @Published public var samplingInterval: SamplingInterval {
         didSet {
+            if !hasCustomMaxIntegrationGap {
+                accumulator.maxIntegrationGapSeconds = SessionAccumulator.recommendedMaxIntegrationGap(for: samplingInterval)
+            }
             if !isApplyingRemoteSync {
                 userDefaults.set(samplingInterval.rawValue, forKey: PowerMonitorDefaultsKey.samplingInterval)
                 postSettingsDidChange()
@@ -125,18 +128,44 @@ public final class PowerMonitorStore: ObservableObject {
         }
     }
 
-    // MARK: - Public Constants
+    @Published public var launchAtLoginEnabled: Bool {
+        didSet {
+            guard !isApplyingRemoteSync else { return }
+            guard let manager = launchAtLoginManager else { return }
+            do {
+                try manager.setEnabled(launchAtLoginEnabled)
+                postSettingsDidChange()
+            } catch {
+                isApplyingRemoteSync = true
+                launchAtLoginEnabled = manager.isEnabled
+                isApplyingRemoteSync = false
+                lastExportMessage = "更新开机自启失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Public Constants & Integration Configuration
 
     public let maxHistoryCount: Int
+
+    public var maxIntegrationGapSeconds: TimeInterval {
+        get { accumulator.maxIntegrationGapSeconds }
+        set {
+            hasCustomMaxIntegrationGap = true
+            accumulator.maxIntegrationGapSeconds = max(1.0, newValue)
+        }
+    }
 
     // MARK: - Private Dependencies & Background Backing Buffers
 
     private let provider: any PowerTelemetryProviding
     private let userDefaults: UserDefaults
     private let sessionBridge: AgentSessionBridge?
+    private let launchAtLoginManager: LaunchAtLoginManager?
     private let enableCrossProcessSync: Bool
     private let ipcSenderID = "dashboard-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
     private var isApplyingRemoteSync = false
+    private var hasCustomMaxIntegrationGap = false
 
     private nonisolated(unsafe) var samplingTask: Task<Void, Never>?
     private nonisolated(unsafe) var memoryReliefTask: Task<Void, Never>?
@@ -156,13 +185,17 @@ public final class PowerMonitorStore: ObservableObject {
         userDefaults: UserDefaults = .standard,
         initialTab: NavigationTab = .overview,
         sessionBridge: AgentSessionBridge? = nil,
-        enableCrossProcessSync: Bool = false
+        enableCrossProcessSync: Bool = false,
+        maxIntegrationGapSeconds: TimeInterval? = nil,
+        launchAtLoginManager: LaunchAtLoginManager? = nil
     ) {
         self.provider = provider
         self.maxHistoryCount = max(10, maxHistoryCount)
         self.userDefaults = userDefaults
         self.sessionBridge = sessionBridge
         self.enableCrossProcessSync = enableCrossProcessSync
+        let resolvedLaunchManager = launchAtLoginManager ?? (enableCrossProcessSync ? .shared : nil)
+        self.launchAtLoginManager = resolvedLaunchManager
         self.selectedTab = initialTab
         self.hardwareProfile = provider.readHardwareProfile()
 
@@ -178,8 +211,16 @@ public final class PowerMonitorStore: ObservableObject {
         let savedWindow = (userDefaults.object(forKey: PowerMonitorDefaultsKey.chartTimeWindow) as? Int)
             .flatMap(ChartTimeWindow.init(rawValue:)) ?? .fiveMinutes
 
+        let resolvedGap = maxIntegrationGapSeconds
+            ?? SessionAccumulator.recommendedMaxIntegrationGap(for: initialInterval)
+        self.hasCustomMaxIntegrationGap = (maxIntegrationGapSeconds != nil)
+
         let now = Date()
-        let initialAccumulator = SessionAccumulator(maxHistoryCount: max(10, maxHistoryCount), startTime: now)
+        let initialAccumulator = SessionAccumulator(
+            maxHistoryCount: max(10, maxHistoryCount),
+            startTime: now,
+            maxIntegrationGapSeconds: resolvedGap
+        )
         let initialStats = initialAccumulator.makeSessionStats(
             electricityRatePerKWh: max(0, savedRate),
             currencySymbol: savedCurrency.isEmpty ? "¥" : savedCurrency
@@ -193,6 +234,7 @@ public final class PowerMonitorStore: ObservableObject {
         self.highPowerThresholdWatts = min(max(savedAlertThreshold, 5), 500)
         self.menuBarDisplayMode = savedMenuBarMode
         self.chartTimeWindow = savedWindow
+        self.launchAtLoginEnabled = resolvedLaunchManager?.isEnabled ?? false
         self.sessionStats = initialStats
         self.bufferedSessionStats = initialStats
         self.menuBarModel = MenuBarStatusModel(
@@ -315,6 +357,12 @@ public final class PowerMonitorStore: ObservableObject {
            parsedWindow != chartTimeWindow {
             chartTimeWindow = parsedWindow
         }
+        if let manager = launchAtLoginManager {
+            let loginEnabled = manager.isEnabled
+            if loginEnabled != launchAtLoginEnabled {
+                launchAtLoginEnabled = loginEnabled
+            }
+        }
     }
 
     // MARK: - Visibility & Detail Level
@@ -393,6 +441,15 @@ public final class PowerMonitorStore: ObservableObject {
         setPaused(!isPaused, notifyPeers: true)
     }
 
+    public func handleSystemWillSleep() {
+        accumulator.markPausedGap()
+    }
+
+    public func handleSystemDidWake() {
+        accumulator.markPausedGap()
+        provider.resetSamplingBaselines()
+    }
+
     public func clearHistory() {
         clearHistoryInternal(notifyPeers: true)
     }
@@ -408,6 +465,7 @@ public final class PowerMonitorStore: ObservableObject {
     }
 
     /// Deterministically ingests a single `PowerSample` into rolling history and live session stats.
+    /// Gaps exceeding `maxIntegrationGapSeconds` (e.g., sleep/suspend) skip Wh integration.
     /// In pure background (`!isMainWindowVisible && !isPopoverVisible`), updates only private
     /// backing buffers and `menuBarModel` without firing `PowerMonitorStore.objectWillChange`.
     public func ingestSample(_ sample: PowerSample) {

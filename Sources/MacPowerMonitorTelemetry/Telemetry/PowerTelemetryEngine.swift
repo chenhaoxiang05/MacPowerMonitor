@@ -24,6 +24,24 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
         hardwareProfile
     }
 
+    /// Resets delta baselines across IOReport, Battery cache, and Process reader (if allocated)
+    /// so the first sample after Mac sleep/wake never produces stale spikes or phantom deltas.
+    public func resetSamplingBaselines() {
+        samplingLock.lock()
+        defer { samplingLock.unlock() }
+        autoreleasepool {
+            ioReportReader.resetBaseline()
+            batteryReader.resetCache()
+            processReader?.resetCaches()
+        }
+    }
+
+    /// Synchronous, thread-safe sampling entry point for zero-Swift-Concurrency GCD callers (e.g., pure-AppKit Agent).
+    /// Runs completely on the caller's thread inside `autoreleasepool` without touching Swift Concurrency thread pools.
+    public func sampleSync(detail: SamplingDetailLevel) -> PowerSample {
+        collectSampleSync(detail: detail)
+    }
+
     public func sample() async -> PowerSample {
         await sample(detail: .full)
     }
@@ -60,7 +78,7 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
 
         let priority: TaskPriority = (detail == .minimal) ? .utility : .userInitiated
         return await Task.detached(priority: priority) { [self] in
-            self.collectSampleSync(detail: detail)
+            self.sampleSync(detail: detail)
         }.value
     }
 
@@ -83,8 +101,16 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
             // In .minimal mode, skip expensive (~14ms) PMP firmware IPC when SMC PPMR or Energy Model CPU
             // is available so background polling completes in ~2–3ms with <0.5% CPU while preserving live wattage.
             let includePMPEnergy = (detail != .minimal) || !(smcReader.hasSocPowerRail || ioReportReader.hasEnergyModelCPU)
-            let ioReport = ioReportReader.sample(includePMPEnergy: includePMPEnergy)
-            let battery = batteryReader.read(includeNotes: detail == .full)
+            let ioReport = ioReportReader.sample(
+                includePMPEnergy: includePMPEnergy,
+                includeMetadata: detail != .minimal
+            )
+            let battery: BatteryAndWallSnapshot
+            if detail == .minimal {
+                battery = batteryReader.readMinimal()
+            } else {
+                battery = batteryReader.read(includeNotes: detail == .full)
+            }
             let smc: SMCAndThermalSnapshot
             switch detail {
             case .minimal:
@@ -225,7 +251,7 @@ public final class PowerTelemetryEngine: PowerTelemetryProviding, @unchecked Sen
                 ))
             }
 
-            // 6. Assemble backend diagnostics (avoid unnecessary allocations in minimal mode)
+            // 6. Assemble backend diagnostics (zero unnecessary allocations in minimal mode)
             var notes: [String] = []
             if detail == .full {
                 notes.append(contentsOf: ioReport.notes)

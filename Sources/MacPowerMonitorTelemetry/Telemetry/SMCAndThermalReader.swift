@@ -150,6 +150,18 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
     private var fullSensorsDiscovered = false
     private var initNotes: [String] = []
 
+    // Direct stored metadata for hot-path power rails (zero Dictionary/String lookups in .minimal ticks)
+    private var railMetaPSTR: CachedKeyMeta?
+    private var railMetaPDTR: CachedKeyMeta?
+    private var railMetaPD0R: CachedKeyMeta?
+    private var railMetaPPMR: CachedKeyMeta?
+    private var railMetaPP0b: CachedKeyMeta?
+    private var railMetaPP4b: CachedKeyMeta?
+    private var railMetaPP2b: CachedKeyMeta?
+    private var railMetaPHPM: CachedKeyMeta?
+    private var railMetaVD0R: CachedKeyMeta?
+    private var railMetaID0R: CachedKeyMeta?
+
     private static let typeFlt  = fourCC("flt ")
     private static let typeSp78 = fourCC("sp78")
     private static let typeFpe2 = fourCC("fpe2")
@@ -213,7 +225,7 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
             dramPowerWatts: rails.phpm,
             dcInVoltageV: rails.vd0r,
             dcInCurrentA: rails.id0r,
-            notes: initNotes
+            notes: []
         )
     }
 
@@ -274,28 +286,28 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         var rails = PowerRails()
         guard smcAvailable && smcConn != 0 else { return rails }
 
-        rails.pstr = readValidPowerLocked("PSTR", minW: 0.2, maxW: 600.0)
+        rails.pstr = readValidPowerMetaLocked(railMetaPSTR, minW: 0.2, maxW: 600.0)
         // Only query PDTR/PD0R DC-in fallback when PSTR is unavailable (saves an SMC ioctl every tick)
         if rails.pstr == nil {
-            rails.pdtr = readValidPowerLocked("PDTR", minW: 0.2, maxW: 600.0)
-                ?? readValidPowerLocked("PD0R", minW: 0.2, maxW: 600.0)
+            rails.pdtr = readValidPowerMetaLocked(railMetaPDTR, minW: 0.2, maxW: 600.0)
+                ?? readValidPowerMetaLocked(railMetaPD0R, minW: 0.2, maxW: 600.0)
         }
-        rails.ppmr = readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0)
+        rails.ppmr = readValidPowerMetaLocked(railMetaPPMR, minW: 0.1, maxW: 400.0)
         if includeCPUBuckRails {
             // Sum P/S-cluster buck (PP0b) + E-cluster bucks (PP4b, PP2b) so deep idle still reports real E-core watts
-            let pRail = readValidPowerLocked("PP0b", minW: 0.0, maxW: 300.0)
-            let eRailA = readValidPowerLocked("PP4b", minW: 0.0, maxW: 50.0)
-            let eRailB = readValidPowerLocked("PP2b", minW: 0.0, maxW: 50.0)
+            let pRail = readValidPowerMetaLocked(railMetaPP0b, minW: 0.0, maxW: 300.0)
+            let eRailA = readValidPowerMetaLocked(railMetaPP4b, minW: 0.0, maxW: 50.0)
+            let eRailB = readValidPowerMetaLocked(railMetaPP2b, minW: 0.0, maxW: 50.0)
             if pRail != nil || eRailA != nil || eRailB != nil {
                 rails.cpuRails = (pRail ?? 0) + (eRailA ?? 0) + (eRailB ?? 0)
             }
         }
-        rails.phpm = readValidPowerLocked("PHPM", minW: 0.05, maxW: 60.0)
+        rails.phpm = readValidPowerMetaLocked(railMetaPHPM, minW: 0.05, maxW: 60.0)
 
-        if let v = readDoubleLocked("VD0R"), v.isFinite, v > 1.0, v < 60.0 {
+        if let v = readDoubleMetaLocked(railMetaVD0R), v.isFinite, v > 1.0, v < 60.0 {
             rails.vd0r = v
         }
-        if let a = readDoubleLocked("ID0R"), a.isFinite, a >= 0.0, a < 40.0 {
+        if let a = readDoubleMetaLocked(railMetaID0R), a.isFinite, a >= 0.0, a < 40.0 {
             rails.id0r = a
         }
         return rails
@@ -408,12 +420,19 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         self.smcConn = conn
         self.smcAvailable = true
 
-        // Minimal init: pre-cache ONLY the fast power/electrical rail keys (<2ms, tiny footprint for resident agent).
+        // Minimal init: pre-cache ONLY the fast power/electrical rail keys (<2ms, zero Dictionary lookup on hot path).
         // Full thermal sensor & fan discovery (#KEY scan) is deferred lazily to the first .popover / .full sample.
-        for key in ["PSTR", "PDTR", "PD0R", "PPMR", "PP0b", "PP4b", "PP2b", "PHPM", "VD0R", "ID0R"] {
-            _ = resolveKeyMetaLocked(key)
-        }
-        socPowerRailDetected = (readValidPowerLocked("PPMR", minW: 0.1, maxW: 400.0) != nil)
+        railMetaPSTR = resolveKeyMetaLocked("PSTR")
+        railMetaPDTR = resolveKeyMetaLocked("PDTR")
+        railMetaPD0R = resolveKeyMetaLocked("PD0R")
+        railMetaPPMR = resolveKeyMetaLocked("PPMR")
+        railMetaPP0b = resolveKeyMetaLocked("PP0b")
+        railMetaPP4b = resolveKeyMetaLocked("PP4b")
+        railMetaPP2b = resolveKeyMetaLocked("PP2b")
+        railMetaPHPM = resolveKeyMetaLocked("PHPM")
+        railMetaVD0R = resolveKeyMetaLocked("VD0R")
+        railMetaID0R = resolveKeyMetaLocked("ID0R")
+        socPowerRailDetected = (readValidPowerMetaLocked(railMetaPPMR, minW: 0.1, maxW: 400.0) != nil)
     }
 
     private func ensureFullSensorsDiscoveredLocked() {
@@ -542,7 +561,12 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
     }
 
     private func readDoubleLocked(_ key: String) -> Double? {
-        guard smcConn != 0, let meta = resolveKeyMetaLocked(key) else { return nil }
+        guard let meta = resolveKeyMetaLocked(key) else { return nil }
+        return readDoubleMetaLocked(meta)
+    }
+
+    private func readDoubleMetaLocked(_ meta: CachedKeyMeta?) -> Double? {
+        guard smcConn != 0, let meta else { return nil }
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
         input.key = meta.code
@@ -557,8 +581,8 @@ internal final class SMCAndThermalReader: @unchecked Sendable {
         }
     }
 
-    private func readValidPowerLocked(_ key: String, minW: Double, maxW: Double) -> Double? {
-        guard let val = readDoubleLocked(key), val.isFinite, val >= minW, val <= maxW else {
+    private func readValidPowerMetaLocked(_ meta: CachedKeyMeta?, minW: Double, maxW: Double) -> Double? {
+        guard let val = readDoubleMetaLocked(meta), val.isFinite, val >= minW, val <= maxW else {
             return nil
         }
         return val

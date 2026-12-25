@@ -184,4 +184,40 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
             XCTAssertFalse(proc.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
+
+    func testSampleSyncMinimalAndResetSamplingBaselinesOnAppleM6() {
+        let engine = PowerTelemetryEngine()
+
+        // Synchronous .minimal sampling (zero Swift Concurrency) matching GCD Agent loop
+        _ = engine.sampleSync(detail: .minimal)
+        var latenciesMs: [Double] = []
+        for _ in 0..<3 {
+            Thread.sleep(forTimeInterval: 0.25)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let sample = engine.sampleSync(detail: .minimal)
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            latenciesMs.append(ms)
+
+            XCTAssertGreaterThan(sample.totalSystemWatts, 2.0)
+            XCTAssertLessThan(sample.totalSystemWatts, 250.0)
+            XCTAssertGreaterThan(sample.socPackageWatts, 0.0)
+            XCTAssertTrue(sample.topProcesses.isEmpty)
+            XCTAssertTrue(sample.temperatures.isEmpty)
+            XCTAssertTrue(sample.fans.isEmpty)
+            XCTAssertTrue(sample.powerSource.isDesktopMac)
+        }
+
+        // Simulate sleep/wake baseline reset and confirm clean post-wake sample
+        engine.resetSamplingBaselines()
+        Thread.sleep(forTimeInterval: 0.25)
+        let postWake = engine.sampleSync(detail: .minimal)
+        XCTAssertTrue(postWake.totalSystemWatts.isFinite)
+        XCTAssertGreaterThan(postWake.totalSystemWatts, 2.0)
+        XCTAssertLessThan(postWake.totalSystemWatts, 250.0)
+        XCTAssertTrue(postWake.socPackageWatts.isFinite)
+
+        let avgMs = latenciesMs.reduce(0, +) / Double(latenciesMs.count)
+        XCTAssertLessThan(avgMs, 40.0, "Synchronous minimal sampling should be fast (got \(avgMs)ms)")
+        print(String(format: "[SyncMinimal] avg=%.2fms", avgMs))
+    }
 }

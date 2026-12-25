@@ -54,7 +54,8 @@ let package = Package(
             path: "Sources/MacPowerMonitorAgent",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("CoreGraphics")
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("IOKit")
             ]
         ),
         // On-demand SwiftUI + Swift Charts dashboard helper (exits cleanly on window close).

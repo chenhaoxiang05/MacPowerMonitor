@@ -736,10 +736,18 @@ public protocol PowerTelemetryProviding: Sendable {
     func readHardwareProfile() -> HardwareProfile
     func sample() async -> PowerSample
     func sample(detail: SamplingDetailLevel) async -> PowerSample
+    func sampleSync(detail: SamplingDetailLevel) -> PowerSample
+    func resetSamplingBaselines()
 }
 
 public extension PowerTelemetryProviding {
     func sample(detail: SamplingDetailLevel) async -> PowerSample {
         await sample()
     }
+
+    func sampleSync(detail: SamplingDetailLevel) -> PowerSample {
+        PowerSample()
+    }
+
+    func resetSamplingBaselines() {}
 }

@@ -61,7 +61,8 @@ final class PowerMonitorStoreTests: XCTestCase {
 
     private func makeStoreAndProvider(
         maxHistoryCount: Int = 1800,
-        samples: [PowerSample] = []
+        samples: [PowerSample] = [],
+        maxIntegrationGapSeconds: TimeInterval? = 7200
     ) -> (PowerMonitorStore, MockTelemetryProvider) {
         let profile = HardwareProfile(
             chipName: "Apple M6",
@@ -79,13 +80,22 @@ final class PowerMonitorStoreTests: XCTestCase {
         let store = PowerMonitorStore(
             provider: provider,
             maxHistoryCount: maxHistoryCount,
-            userDefaults: defaults
+            userDefaults: defaults,
+            maxIntegrationGapSeconds: maxIntegrationGapSeconds
         )
         return (store, provider)
     }
 
-    private func makeStore(maxHistoryCount: Int = 1800, samples: [PowerSample] = []) -> PowerMonitorStore {
-        makeStoreAndProvider(maxHistoryCount: maxHistoryCount, samples: samples).0
+    private func makeStore(
+        maxHistoryCount: Int = 1800,
+        samples: [PowerSample] = [],
+        maxIntegrationGapSeconds: TimeInterval? = 7200
+    ) -> PowerMonitorStore {
+        makeStoreAndProvider(
+            maxHistoryCount: maxHistoryCount,
+            samples: samples,
+            maxIntegrationGapSeconds: maxIntegrationGapSeconds
+        ).0
     }
 
     func testSessionEnergyIntegrationAccuracyAndStats() {
@@ -292,6 +302,29 @@ final class PowerMonitorStoreTests: XCTestCase {
         XCTAssertEqual(store.activeSamplingDetail, .minimal)
 
         XCTAssertEqual(provider.requestedDetails, [.full, .minimal, .popover])
+    }
+
+    func testSleepWakeGapGuardInPowerMonitorStore() {
+        // Use nil so store applies its real default 15.0s sleep-gap guard
+        let store = makeStore(maxIntegrationGapSeconds: nil)
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Normal 10s tick at 36W -> 0.10 Wh
+        store.ingestSample(PowerSample(timestamp: t0, totalSystemWatts: 36.0, socPackageWatts: 10.0))
+        store.ingestSample(PowerSample(timestamp: t0.addingTimeInterval(10), totalSystemWatts: 36.0, socPackageWatts: 10.0))
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 0.10, accuracy: 1e-6)
+        XCTAssertEqual(store.sessionStats.elapsedSeconds, 10.0, accuracy: 1e-6)
+
+        // Simulate 8-hour Mac sleep (dt = 28,800s) -> ZERO phantom Wh added!
+        let afterSleep = t0.addingTimeInterval(10 + 28_800)
+        store.ingestSample(PowerSample(timestamp: afterSleep, totalSystemWatts: 36.0, socPackageWatts: 10.0))
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 0.10, accuracy: 1e-6)
+        XCTAssertEqual(store.sessionStats.elapsedSeconds, 10.0, accuracy: 1e-6)
+
+        // Next normal 10s tick at 36W -> +0.10 Wh (total 0.20 Wh, elapsed 20s)
+        store.ingestSample(PowerSample(timestamp: afterSleep.addingTimeInterval(10), totalSystemWatts: 36.0, socPackageWatts: 10.0))
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(store.sessionStats.elapsedSeconds, 20.0, accuracy: 1e-6)
     }
 
     func testSampleNowAndStartStopLifecycle() async throws {

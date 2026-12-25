@@ -2,6 +2,8 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit
+import IOKit.pwr_mgt
 import MacPowerMonitorTelemetry
 
 // MARK: - CLI Options
@@ -57,22 +59,159 @@ struct AgentLaunchOptions {
     }
 }
 
-// MARK: - Pure-AppKit Menu Bar Resident Agent
+// MARK: - POSIX flock Single-Instance Lock (Zero LaunchServices Overhead)
+
+final class AgentInstanceLock {
+    private var fd: Int32 = -1
+
+    func acquire() -> Bool {
+        let cacheDir = AgentSessionBridge.cacheDirectoryURL
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let lockPath = cacheDir.appendingPathComponent("agent.lock").path
+        let descriptor = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            return true
+        }
+        if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            close(descriptor)
+            return false
+        }
+        ftruncate(descriptor, 0)
+        lseek(descriptor, 0, SEEK_SET)
+        let pidLine = "\(getpid())\n"
+        pidLine.utf8.withContiguousStorageIfAvailable { buf in
+            if let base = buf.baseAddress {
+                _ = write(descriptor, base, buf.count)
+            }
+        }
+        self.fd = descriptor
+        return true
+    }
+
+    deinit {
+        if fd >= 0 {
+            flock(fd, LOCK_UN)
+            close(fd)
+        }
+    }
+}
+
+// MARK: - Pure IOKit Sleep/Wake Monitor (Zero NSWorkspace Overhead)
+
+private final class SystemPowerSleepMonitor: @unchecked Sendable {
+    // Standard IOKit IOMessage.h ABI constants (sys_iokit | sub_iokit_common | msg)
+    private static let msgCanSystemSleep: UInt32 = 0xE000_0270
+    private static let msgSystemWillSleep: UInt32 = 0xE000_0280
+    private static let msgSystemWillNotSleep: UInt32 = 0xE000_0290
+    private static let msgSystemHasPoweredOn: UInt32 = 0xE000_0300
+
+    private var rootPort: io_connect_t = 0
+    private var notifyPort: IONotificationPortRef?
+    private var notifier: io_object_t = 0
+
+    private let onWillSleep: @MainActor @Sendable () -> Void
+    private let onDidWake: @MainActor @Sendable () -> Void
+
+    init(
+        onWillSleep: @escaping @MainActor @Sendable () -> Void,
+        onDidWake: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.onWillSleep = onWillSleep
+        self.onDidWake = onDidWake
+    }
+
+    func start() {
+        guard rootPort == 0 else { return }
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var portRef: IONotificationPortRef?
+        var notifierObj: io_object_t = 0
+        let root = IORegisterForSystemPower(
+            selfPtr,
+            &portRef,
+            { refcon, _, messageType, messageArgument in
+                guard let refcon else { return }
+                let monitor = Unmanaged<SystemPowerSleepMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                monitor.handlePowerMessage(messageType: messageType, messageArgument: messageArgument)
+            },
+            &notifierObj
+        )
+        guard root != 0, let portRef else {
+            return
+        }
+        self.rootPort = root
+        self.notifyPort = portRef
+        self.notifier = notifierObj
+        IONotificationPortSetDispatchQueue(portRef, DispatchQueue.main)
+    }
+
+    func stop() {
+        if notifier != 0 {
+            IODeregisterForSystemPower(&notifier)
+            notifier = 0
+        }
+        if let portRef = notifyPort {
+            IONotificationPortDestroy(portRef)
+            notifyPort = nil
+        }
+        if rootPort != 0 {
+            IOServiceClose(rootPort)
+            rootPort = 0
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func handlePowerMessage(messageType: UInt32, messageArgument: UnsafeMutableRawPointer?) {
+        let notificationID = Int(bitPattern: messageArgument)
+        switch messageType {
+        case Self.msgCanSystemSleep:
+            IOAllowPowerChange(rootPort, notificationID)
+        case Self.msgSystemWillSleep:
+            let callback = onWillSleep
+            MainActor.assumeIsolated {
+                callback()
+            }
+            IOAllowPowerChange(rootPort, notificationID)
+        case Self.msgSystemHasPoweredOn, Self.msgSystemWillNotSleep:
+            let callback = onDidWake
+            MainActor.assumeIsolated {
+                callback()
+            }
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - Pure-AppKit Menu Bar Resident Agent (Zero Swift Concurrency / Zero NSWorkspace)
 
 @MainActor
 final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let options: AgentLaunchOptions
     private let defaults: UserDefaults
     private let bridge: AgentSessionBridge
+    private let launchAtLoginManager: LaunchAtLoginManager
     private let engine: PowerTelemetryEngine
     private let senderID = "agent-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+
+    // Dedicated single serial GCD queue for synchronous `.minimal` sampling (zero Swift Concurrency threads)
+    private let telemetryQueue = DispatchQueue(
+        label: "io.github.chenhaoxiang05.MacPowerMonitor.telemetry",
+        qos: .utility
+    )
+    private var samplingTimer: DispatchSourceTimer?
+    private var sleepMonitor: SystemPowerSleepMonitor?
 
     private var accumulator: SessionAccumulator
     private var latestSample: PowerSample?
     private var isPaused: Bool = false
     private var isDashboardOpen: Bool = false
     private var isMenuOpen: Bool = false
+    private var isSleeping: Bool = false
     private var hasConsumedInitialForwardedArgs: Bool = false
+    private var directDashboardPID: pid_t?
     private var tickCount: Int = 0
 
     // Settings synced with shared UserDefaults
@@ -80,6 +219,8 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     private var menuBarDisplayMode: MenuBarDisplayMode = .iconAndTotalWatts
     private var electricityRatePerKWh: Double = 0.6
     private var currencySymbol: String = "¥"
+    private var highPowerAlertEnabled: Bool = true
+    private var highPowerThresholdWatts: Double = 65.0
 
     // Pure AppKit UI (NO SwiftUI / Charts / Metal / CoreSVG)
     private var statusItem: NSStatusItem!
@@ -88,6 +229,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     private let statusFont: NSFont
     private var lastRenderedTitle: String?
     private var lastRenderedShowsIcon: Bool?
+    private var lastRenderedAlertLevel: Int = 0 // 0 = normal, 1 = warning, 2 = critical
 
     // Reusable NSMenuItems updated only while menu is open
     private let systemSummaryItem = NSMenuItem(title: "整机功耗：采样中...", action: nil, keyEquivalent: "")
@@ -95,17 +237,17 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     private let powerSourceSummaryItem = NSMenuItem(title: "供电：检测中...", action: nil, keyEquivalent: "")
     private let sessionSummaryItem = NSMenuItem(title: "会话：-- Wh · 均值 -- · 峰值 --", action: nil, keyEquivalent: "")
     private let pauseToggleItem = NSMenuItem(title: "暂停监测", action: nil, keyEquivalent: "p")
+    private let launchAtLoginItem = NSMenuItem(title: "开机后台自启", action: nil, keyEquivalent: "")
     private var intervalMenuItems: [SamplingInterval: NSMenuItem] = [:]
     private var displayModeMenuItems: [MenuBarDisplayMode: NSMenuItem] = [:]
 
-    private var samplingTask: Task<Void, Never>?
     private var ipcTokens: [NSObjectProtocol] = []
-    private var workspaceTokens: [NSObjectProtocol] = []
 
     init(options: AgentLaunchOptions) {
         self.options = options
         self.defaults = PowerMonitorAppIdentity.sharedUserDefaults
         self.bridge = AgentSessionBridge.shared
+        self.launchAtLoginManager = LaunchAtLoginManager.shared
         self.engine = PowerTelemetryEngine()
         self.accumulator = SessionAccumulator(maxHistoryCount: 1800)
         self.boltTemplateImage = Self.makeTemplateBoltImage()
@@ -118,6 +260,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         loadSharedSettings()
+        accumulator.maxIntegrationGapSeconds = SessionAccumulator.recommendedMaxIntegrationGap(for: samplingInterval)
 
         if let snapshot = bridge.load(maxAgeSeconds: 3600) {
             accumulator.restore(from: snapshot)
@@ -129,16 +272,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
 
         setupStatusItemAndMenu()
         setupObservers()
-        startSamplingLoop()
+        setupSleepMonitor()
+        startSamplingTimer()
 
         if !options.backgroundOnly {
             openDashboard(useInitialForwardedArgs: true)
         }
 
         if let closeAfter = options.closeDashboardAfterSeconds {
-            Task { @MainActor [weak self] in
-                let ns = UInt64(closeAfter * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: ns)
+            DispatchQueue.main.asyncAfter(deadline: .now() + closeAfter) { [weak self] in
                 guard let self else { return }
                 AgentSessionBridge.post(AgentIPCNotification.closeDashboard, senderID: self.senderID)
             }
@@ -148,19 +290,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        samplingTask?.cancel()
-        samplingTask = nil
+        stopSamplingTimer()
+        sleepMonitor?.stop()
+        sleepMonitor = nil
         persistSnapshot()
         let distCenter = DistributedNotificationCenter.default()
         for token in ipcTokens {
             distCenter.removeObserver(token)
         }
         ipcTokens.removeAll()
-        let wsCenter = NSWorkspace.shared.notificationCenter
-        for token in workspaceTokens {
-            wsCenter.removeObserver(token)
-        }
-        workspaceTokens.removeAll()
     }
 
     // MARK: - Pure CoreGraphics Bolt Icon (Zero SF Symbols / Zero CoreSVG)
@@ -194,6 +332,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     private func setupStatusItemAndMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
+            button.font = statusFont
             button.imageScaling = .scaleProportionallyDown
             button.toolTip = "MacPowerMonitor 实时功耗监测"
         }
@@ -255,6 +394,10 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         modeParent.submenu = modeSubmenu
         menu.addItem(modeParent)
 
+        launchAtLoginItem.target = self
+        launchAtLoginItem.action = #selector(handleToggleLaunchAtLogin)
+        menu.addItem(launchAtLoginItem)
+
         let clearItem = NSMenuItem(
             title: "清空历史记录",
             action: #selector(handleClearHistory),
@@ -291,12 +434,19 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     private func refreshMenuContents() {
         autoreleasepool {
             if let sample = latestSample {
-                let statusSuffix = isPaused ? " (已暂停)" : ""
+                let alertSuffix: String
+                if isPaused {
+                    alertSuffix = " (已暂停)"
+                } else if highPowerAlertEnabled && sample.totalSystemWatts >= highPowerThresholdWatts {
+                    alertSuffix = String(format: " (⚠ 超过 %.0fW)", highPowerThresholdWatts)
+                } else {
+                    alertSuffix = ""
+                }
                 systemSummaryItem.title = String(
                     format: "整机功耗：%.1f W · SoC：%.1f W%@",
                     sample.totalSystemWatts,
                     sample.socPackageWatts,
-                    statusSuffix
+                    alertSuffix
                 )
                 subsystemSummaryItem.title = String(
                     format: "CPU %.1fW · GPU %.1fW · ANE %.1fW · DRAM %.1fW",
@@ -328,6 +478,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             }
 
             pauseToggleItem.title = isPaused ? "恢复监测" : "暂停监测"
+            launchAtLoginItem.state = launchAtLoginManager.isEnabled ? .on : .off
 
             for (interval, item) in intervalMenuItems {
                 item.state = (interval == samplingInterval) ? .on : .off
@@ -369,22 +520,29 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         }
 
         let title: String
+        var alertLevel = 0
         if isPaused {
             title = menuBarDisplayMode == .iconOnly ? "" : "已暂停"
         } else if let sample = latestSample {
+            if highPowerAlertEnabled && sample.totalSystemWatts >= highPowerThresholdWatts {
+                alertLevel = sample.totalSystemWatts >= (highPowerThresholdWatts * 1.25) ? 2 : 1
+            }
             switch menuBarDisplayMode {
             case .iconAndTotalWatts, .totalWattsOnly:
                 title = String(format: "%.1fW", sample.totalSystemWatts)
             case .totalAndSocWatts:
                 title = String(format: "%.1fW · %.1fW", sample.totalSystemWatts, sample.socPackageWatts)
             case .iconOnly:
-                title = ""
+                title = alertLevel > 0 ? "⚠" : ""
             }
         } else {
             title = menuBarDisplayMode == .iconOnly ? "" : "-- W"
         }
 
-        if showsIcon != lastRenderedShowsIcon {
+        let showsIconChanged = (showsIcon != lastRenderedShowsIcon)
+        let titleOrAlertChanged = (title != lastRenderedTitle || alertLevel != lastRenderedAlertLevel)
+
+        if showsIconChanged {
             lastRenderedShowsIcon = showsIcon
             button.image = showsIcon ? boltTemplateImage : nil
             if !showsIcon {
@@ -396,18 +554,28 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             }
         }
 
-        if title != lastRenderedTitle {
+        if titleOrAlertChanged || showsIconChanged {
             lastRenderedTitle = title
+            lastRenderedAlertLevel = alertLevel
             if showsIcon {
                 button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             }
             if title.isEmpty {
-                button.attributedTitle = NSAttributedString(string: "")
+                button.title = ""
+            } else if alertLevel == 0 {
+                // Plain String assignment uses preconfigured `button.font` with zero NSAttributedString churn.
+                button.title = showsIcon ? " \(title)" : title
             } else {
-                let displayString = showsIcon ? " \(title)" : title
+                let alertText = title == "⚠"
+                    ? (showsIcon ? " ⚠" : "⚠")
+                    : (showsIcon ? " ⚠ \(title)" : "⚠ \(title)")
+                let color: NSColor = (alertLevel >= 2) ? .systemRed : .systemOrange
                 button.attributedTitle = NSAttributedString(
-                    string: displayString,
-                    attributes: [.font: statusFont]
+                    string: alertText,
+                    attributes: [
+                        .font: statusFont,
+                        .foregroundColor: color
+                    ]
                 )
             }
         }
@@ -423,6 +591,9 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         isPaused.toggle()
         if isPaused {
             accumulator.markPausedGap()
+            stopSamplingTimer()
+        } else {
+            startSamplingTimer()
         }
         defaults.set(isPaused, forKey: PowerMonitorDefaultsKey.isPaused)
         persistSnapshot()
@@ -438,9 +609,12 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
               let interval = SamplingInterval(rawValue: num.doubleValue),
               interval != samplingInterval else { return }
         samplingInterval = interval
+        accumulator.maxIntegrationGapSeconds = SessionAccumulator.recommendedMaxIntegrationGap(for: interval)
         defaults.set(interval.rawValue, forKey: PowerMonitorDefaultsKey.samplingInterval)
         AgentSessionBridge.post(AgentIPCNotification.settingsDidChange, senderID: senderID)
-        restartSamplingLoop()
+        if !isPaused && !isSleeping {
+            startSamplingTimer()
+        }
         if isMenuOpen {
             refreshMenuContents()
         }
@@ -454,6 +628,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         defaults.set(mode.rawValue, forKey: PowerMonitorDefaultsKey.menuBarDisplayMode)
         AgentSessionBridge.post(AgentIPCNotification.settingsDidChange, senderID: senderID)
         updateStatusButton()
+        if isMenuOpen {
+            refreshMenuContents()
+        }
+    }
+
+    @objc private func handleToggleLaunchAtLogin() {
+        let nextEnabled = !launchAtLoginManager.isEnabled
+        try? launchAtLoginManager.setEnabled(nextEnabled)
+        AgentSessionBridge.post(AgentIPCNotification.settingsDidChange, senderID: senderID)
         if isMenuOpen {
             refreshMenuContents()
         }
@@ -476,17 +659,24 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         NSApp.terminate(nil)
     }
 
-    // MARK: - Dashboard Helper Process Management
+    // MARK: - Dashboard Launch (Zero NSWorkspace Usage)
+
+    private func isTrackedDirectDashboardAlive() -> Bool {
+        guard let pid = directDashboardPID else { return false }
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        directDashboardPID = nil
+        return false
+    }
 
     private func openDashboard(useInitialForwardedArgs: Bool) {
-        let runningDashboards = NSRunningApplication.runningApplications(
-            withBundleIdentifier: PowerMonitorAppIdentity.dashboardBundleIdentifier
-        )
-        if let existing = runningDashboards.first {
-            isDashboardOpen = true
-            existing.activate(options: [.activateAllWindows])
-            AgentSessionBridge.post(AgentIPCNotification.openDashboard, senderID: senderID)
-            return
+        if isDashboardOpen {
+            if directDashboardPID == nil || isTrackedDirectDashboardAlive() {
+                AgentSessionBridge.post(AgentIPCNotification.openDashboard, senderID: senderID)
+                return
+            }
+            isDashboardOpen = false
         }
 
         persistSnapshot()
@@ -503,24 +693,45 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             .appendingPathComponent("Contents/Helpers/MacPowerMonitorDashboard.app", isDirectory: true)
 
         if FileManager.default.fileExists(atPath: helperBundleURL.path) {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            config.createsNewApplicationInstance = false
-            config.arguments = argsToPass
-            NSWorkspace.shared.openApplication(at: helperBundleURL, configuration: config) { [weak self] app, error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if app != nil && error == nil {
-                        self.isDashboardOpen = true
-                    } else {
-                        let directExec = helperBundleURL.appendingPathComponent("Contents/MacOS/MacPowerMonitorDashboard")
-                        if FileManager.default.isExecutableFile(atPath: directExec.path) {
-                            let process = Process()
-                            process.executableURL = directExec
-                            process.arguments = argsToPass
-                            if (try? process.run()) != nil {
-                                self.isDashboardOpen = true
+            let helperPath = helperBundleURL.path
+            let directExecPath = helperBundleURL
+                .appendingPathComponent("Contents/MacOS/MacPowerMonitorDashboard")
+                .path
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let launcher = Process()
+                launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                var openArgs = ["-a", helperPath]
+                if !argsToPass.isEmpty {
+                    openArgs.append("--args")
+                    openArgs.append(contentsOf: argsToPass)
+                }
+                launcher.arguments = openArgs
+                do {
+                    try launcher.run()
+                    launcher.waitUntilExit()
+                    if launcher.terminationStatus == 0 {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.isDashboardOpen = true
                             }
+                        }
+                        return
+                    }
+                } catch {
+                    // Fall through to direct executable launch below
+                }
+
+                guard FileManager.default.isExecutableFile(atPath: directExecPath) else { return }
+                let fallback = Process()
+                fallback.executableURL = URL(fileURLWithPath: directExecPath)
+                fallback.arguments = argsToPass
+                if (try? fallback.run()) != nil {
+                    let pid = fallback.processIdentifier
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.directDashboardPID = pid
+                            self?.isDashboardOpen = true
                         }
                     }
                 }
@@ -536,39 +747,48 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             process.executableURL = siblingDashboard
             process.arguments = argsToPass
             if (try? process.run()) != nil {
+                directDashboardPID = process.processIdentifier
                 isDashboardOpen = true
             }
         }
     }
 
-    // MARK: - Background `.minimal` Sampling Loop
+    // MARK: - Synchronous GCD Sampling Timer (Zero Swift Concurrency Overhead)
 
-    private func startSamplingLoop() {
-        samplingTask?.cancel()
+    private func startSamplingTimer() {
+        stopSamplingTimer()
+        guard !isPaused, !isSleeping else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: telemetryQueue)
+        let intervalMs = Int(max(250.0, samplingInterval.seconds * 1000.0))
+        timer.schedule(
+            deadline: .now() + .milliseconds(120),
+            repeating: .milliseconds(intervalMs),
+            leeway: .milliseconds(200)
+        )
+
         let engine = self.engine
-        samplingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { break }
-                if !self.isPaused {
-                    let sample = await Task.detached(priority: .utility) {
-                        await engine.sample(detail: .minimal)
-                    }.value
-                    if Task.isCancelled { break }
-                    if !self.isPaused {
-                        self.handleMinimalSample(sample)
+        timer.setEventHandler { [weak self] in
+            autoreleasepool {
+                let sample = engine.sampleSync(detail: .minimal)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleMinimalSample(sample)
                     }
                 }
-                let sleepNs = UInt64(max(0.25, self.samplingInterval.seconds) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: sleepNs)
             }
         }
+        samplingTimer = timer
+        timer.resume()
     }
 
-    private func restartSamplingLoop() {
-        startSamplingLoop()
+    private func stopSamplingTimer() {
+        samplingTimer?.cancel()
+        samplingTimer = nil
     }
 
     private func handleMinimalSample(_ sample: PowerSample) {
+        guard !isPaused, !isSleeping else { return }
         autoreleasepool {
             latestSample = sample
             _ = accumulator.ingest(sample: sample)
@@ -580,12 +800,37 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             tickCount += 1
             if tickCount >= 60 {
                 tickCount = 0
-                if !isDashboardOpen {
-                    persistSnapshot()
-                }
+                // Zero periodic SSD writes during idle; only return unused malloc pages to macOS.
                 _ = malloc_zone_pressure_relief(nil, 0)
             }
         }
+    }
+
+    // MARK: - Sleep / Wake Handling
+
+    private func setupSleepMonitor() {
+        let monitor = SystemPowerSleepMonitor(
+            onWillSleep: { [weak self] in
+                guard let self else { return }
+                self.isSleeping = true
+                self.accumulator.markPausedGap()
+                self.stopSamplingTimer()
+            },
+            onDidWake: { [weak self] in
+                guard let self else { return }
+                self.isSleeping = false
+                self.accumulator.markPausedGap()
+                let engine = self.engine
+                self.telemetryQueue.async {
+                    engine.resetSamplingBaselines()
+                }
+                if !self.isPaused {
+                    self.startSamplingTimer()
+                }
+            }
+        )
+        monitor.start()
+        sleepMonitor = monitor
     }
 
     // MARK: - Settings & IPC Observers
@@ -616,6 +861,18 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         } else {
             currencySymbol = "¥"
         }
+
+        if let enabled = defaults.object(forKey: PowerMonitorDefaultsKey.highPowerAlertEnabled) as? Bool {
+            highPowerAlertEnabled = enabled
+        } else {
+            highPowerAlertEnabled = true
+        }
+
+        if let threshold = defaults.object(forKey: PowerMonitorDefaultsKey.highPowerThresholdWatts) as? Double {
+            highPowerThresholdWatts = min(max(threshold, 5), 500)
+        } else {
+            highPowerThresholdWatts = 65.0
+        }
     }
 
     private func persistSnapshot() {
@@ -629,6 +886,9 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             isPaused = snapshot.isPaused
             if isPaused {
                 accumulator.markPausedGap()
+                stopSamplingTimer()
+            } else if !isSleeping {
+                startSamplingTimer()
             }
         }
         updateStatusButton()
@@ -638,9 +898,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func scheduleDelayedPressureRelief(delaySeconds: Double) {
-        Task { @MainActor in
-            let ns = UInt64(delaySeconds * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: ns)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) {
             _ = malloc_zone_pressure_relief(nil, 0)
         }
     }
@@ -656,7 +914,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 queue: .main
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.openDashboard(useInitialForwardedArgs: false)
                 }
             }
@@ -668,7 +926,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.isDashboardOpen = true
                 }
             }
@@ -680,9 +938,10 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isDashboardOpen = false
+                    self.directDashboardPID = nil
                     self.reloadSnapshotFromDashboard()
                     self.scheduleDelayedPressureRelief(delaySeconds: 1.0)
                 }
@@ -696,12 +955,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 queue: .main
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     let oldInterval = self.samplingInterval
                     self.loadSharedSettings()
-                    if self.samplingInterval != oldInterval {
-                        self.restartSamplingLoop()
+                    self.accumulator.maxIntegrationGapSeconds = SessionAccumulator.recommendedMaxIntegrationGap(
+                        for: self.samplingInterval
+                    )
+                    if self.samplingInterval != oldInterval && !self.isPaused && !self.isSleeping {
+                        self.startSamplingTimer()
                     }
                     self.updateStatusButton()
                     if self.isMenuOpen {
@@ -718,7 +980,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 queue: .main
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     self.accumulator.clear()
                     self.latestSample = nil
@@ -737,12 +999,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 queue: .main
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     let paused = self.defaults.bool(forKey: PowerMonitorDefaultsKey.isPaused)
                     self.isPaused = paused
                     if paused {
                         self.accumulator.markPausedGap()
+                        self.stopSamplingTimer()
+                    } else if !self.isSleeping {
+                        self.startSamplingTimer()
                     }
                     self.updateStatusButton()
                     if self.isMenuOpen {
@@ -759,30 +1024,9 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
                 queue: .main
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.persistSnapshot()
                     NSApp.terminate(nil)
-                }
-            }
-        )
-
-        workspaceTokens.append(
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didTerminateApplicationNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] notification in
-                guard let terminated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                      terminated.bundleIdentifier == PowerMonitorAppIdentity.dashboardBundleIdentifier else {
-                    return
-                }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.isDashboardOpen {
-                        self.isDashboardOpen = false
-                        self.reloadSnapshotFromDashboard()
-                        self.scheduleDelayedPressureRelief(delaySeconds: 1.0)
-                    }
                 }
             }
         )
@@ -792,14 +1036,10 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
 // MARK: - Entry Point
 
 let launchOptions = AgentLaunchOptions.parse()
+let instanceLock = AgentInstanceLock()
 
-// Single-instance guard: if the resident agent is already running, ask it to open Dashboard and exit.
-let myPID = getpid()
-let existingAgents = NSRunningApplication.runningApplications(
-    withBundleIdentifier: PowerMonitorAppIdentity.agentBundleIdentifier
-).filter { $0.processIdentifier != myPID }
-
-if !existingAgents.isEmpty {
+// Single-instance guard via POSIX flock (zero LaunchServices / NSRunningApplication overhead).
+if !instanceLock.acquire() {
     if !launchOptions.backgroundOnly {
         AgentSessionBridge.post(AgentIPCNotification.openDashboard)
     }
@@ -811,7 +1051,7 @@ autoreleasepool {
     app.setActivationPolicy(.accessory)
     let controller = PowerMonitorAgentController(options: launchOptions)
     app.delegate = controller
-    withExtendedLifetime(controller) {
+    withExtendedLifetime((instanceLock, controller)) {
         app.run()
     }
 }
