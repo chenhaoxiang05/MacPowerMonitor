@@ -106,7 +106,20 @@ public struct SessionAccumulator: Sendable {
     /// Gaps exceeding this threshold (e.g., Mac sleep/suspend) are skipped to prevent phantom Wh spikes.
     public var maxIntegrationGapSeconds: TimeInterval
 
-    public private(set) var history: [PowerHistoryPoint] = []
+    private var points: [PowerHistoryPoint] = []
+    private var oldestIndex = 0
+
+    /// Only materialize chronological order for the dashboard, exports and snapshots.
+    /// The menu bar agent can keep sampling without shifting the entire history.
+    public var history: [PowerHistoryPoint] {
+        guard oldestIndex != 0 else { return points }
+        var ordered: [PowerHistoryPoint] = []
+        ordered.reserveCapacity(points.count)
+        ordered.append(contentsOf: points[oldestIndex...])
+        ordered.append(contentsOf: points[..<oldestIndex])
+        return ordered
+    }
+
     public private(set) var sessionStartTime: Date
     public private(set) var totalSampleCount: Int = 0
     public private(set) var activeElapsedSeconds: TimeInterval = 0
@@ -135,7 +148,8 @@ public struct SessionAccumulator: Sendable {
     }
 
     public mutating func clear(now: Date = Date()) {
-        history.removeAll(keepingCapacity: false)
+        points.removeAll(keepingCapacity: false)
+        oldestIndex = 0
         sessionStartTime = now
         totalSampleCount = 0
         activeElapsedSeconds = 0
@@ -187,9 +201,12 @@ public struct SessionAccumulator: Sendable {
         sumSocWatts += socWatts
         peakSocWatts = max(peakSocWatts, socWatts)
 
-        history.append(point)
-        if history.count > maxHistoryCount {
-            history.removeFirst(history.count - maxHistoryCount)
+        if points.count < maxHistoryCount {
+            points.append(point)
+        } else {
+            points[oldestIndex] = point
+            oldestIndex += 1
+            if oldestIndex == maxHistoryCount { oldestIndex = 0 }
         }
     }
 
@@ -205,12 +222,13 @@ public struct SessionAccumulator: Sendable {
         totalEnergyWh = max(0, snapshot.totalEnergyWh)
         lastIntegratedTimestamp = snapshot.lastIntegratedTimestamp
         lastIntegratedSystemWatts = max(0, snapshot.lastIntegratedSystemWatts)
-        hasPausedGap = snapshot.isPaused
+        hasPausedGap = snapshot.isPaused || (totalSampleCount > 0 && lastIntegratedTimestamp == nil)
 
+        oldestIndex = 0
         if snapshot.history.count > maxHistoryCount {
-            history = Array(snapshot.history.suffix(maxHistoryCount))
+            points = Array(snapshot.history.suffix(maxHistoryCount))
         } else {
-            history = snapshot.history
+            points = snapshot.history
         }
     }
 
@@ -227,7 +245,9 @@ public struct SessionAccumulator: Sendable {
             sumSocWatts: sumSocWatts,
             peakSocWatts: peakSocWatts,
             totalEnergyWh: totalEnergyWh,
-            lastIntegratedTimestamp: lastIntegratedTimestamp,
+            // A resumed session may still be waiting for its first post-gap sample.
+            // Omit the baseline so v1 readers also skip the paused interval.
+            lastIntegratedTimestamp: hasPausedGap ? nil : lastIntegratedTimestamp,
             lastIntegratedSystemWatts: lastIntegratedSystemWatts,
             isPaused: isPaused,
             history: history
