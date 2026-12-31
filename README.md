@@ -83,29 +83,22 @@
 
 ## 下载与安装
 
-### 方式一：通过 GitHub Releases 下载预编译安装包（推荐）
+### Apple Silicon 安装包
 
-1. 前往 [GitHub Releases](https://github.com/chenhaoxiang05/MacPowerMonitor/releases) 页面，下载最新版本的安装包（当前最新：`v1.3.0`）：
-   - **`MacPowerMonitor-1.3.0-arm64.dmg`**：标准 macOS 磁盘映像安装包（推荐）
-   - **`MacPowerMonitor-1.3.0-arm64.zip`**：绿色便携压缩包
-   - **`SHA256SUMS.txt`**：安装包 SHA-256 校验文件
-2. **安装步骤**：
-   - 使用 `.dmg`：双击打开映像文件，将 **`MacPowerMonitor.app`** 拖入右侧的 **`Applications`**（应用程序）文件夹即可。
-   - 使用 `.zip`：双击解压后将 **`MacPowerMonitor.app`** 移入 `/Applications` 目录。
-3. **（可选）校验文件完整性**：
+[下载 DMG](https://github.com/chenhaoxiang05/MacPowerMonitor/releases/download/v1.3.0/MacPowerMonitor-1.3.0-arm64.dmg) · [下载 ZIP](https://github.com/chenhaoxiang05/MacPowerMonitor/releases/download/v1.3.0/MacPowerMonitor-1.3.0-arm64.zip) · [校验清单](https://github.com/chenhaoxiang05/MacPowerMonitor/releases/download/v1.3.0/SHA256SUMS.txt) · [所有版本](https://github.com/chenhaoxiang05/MacPowerMonitor/releases)
+
+以上链接对应 Apple Silicon 版 v1.3.0。DMG 和 ZIP 任选一个即可。
+
+1. 把安装包和同一版本的 `SHA256SUMS.txt` 放在同一目录，在该目录打开终端并运行以下命令。确认下载的文件名后显示 `OK`。
+
    ```bash
-   shasum -a 256 -c SHA256SUMS.txt
+   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
    ```
 
-> [!TIP]
-> **关于 macOS Gatekeeper 首次打开提示（自签名应用）**
->
-> 本项目发布包采用 Ad-hoc 本地签名（未通过付费 Apple Developer ID 公证）。首次打开时如果 macOS 提示“无法验证开发者”或“已损坏，无法打开”，可任选以下方式之一放行：
-> - **方式 A（终端移除隔离属性，最快捷）**：
->   ```bash
->   xattr -cr /Applications/MacPowerMonitor.app
->   ```
-> - **方式 B（系统图形界面）**：在「应用程序」文件夹中**右键点击** `MacPowerMonitor.app` → 选择「打开」→ 在弹窗中点击「仍要打开」；若系统拦截，可在「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+2. 使用 DMG 时，打开映像并将应用拖到右侧的「应用程序」。使用 ZIP 时，先解压，再把 `MacPowerMonitor.app` 移到「应用程序」。
+
+> [!NOTE]
+> 发布包使用本地临时签名，未经 Apple 公证。如果 macOS 提示无法验证开发者，请先核实下载来源，并参阅 [Apple 的安全打开应用指南](https://support.apple.com/zh-cn/102445)。如果校验失败或系统提示应用已损坏，请停止安装。
 
 ### 系统要求
 
@@ -154,6 +147,10 @@ swift test
 ```
 
 ---
+
+测试会检查当前 Mac 的硬件信息和基础采样。依赖特定功率轨、温度传感器和时延范围的测试仅在 `Mac18,5` 上执行，其他机型会显示跳过。
+
+打包脚本在临时目录中完成签名和严格校验，避免同步目录附加的 Finder 信息影响构建。生成的 DMG 会校验映像完整性，ZIP 会解压并复核应用签名。确认两份归档都能通过检查后，脚本才会更新 `dist/` 中的同名安装包及校验清单。
 
 ## 架构概览
 
