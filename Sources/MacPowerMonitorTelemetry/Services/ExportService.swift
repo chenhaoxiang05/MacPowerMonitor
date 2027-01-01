@@ -1,6 +1,9 @@
 import Foundation
 
 public enum ExportService {
+    // The half-second sampling mode produces more than one reading per second.
+    private static let timestampFormat = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
     public struct ExportPayload: Codable, Sendable {
         public let exportedAt: Date
         public let hardwareProfile: HardwareProfile
@@ -21,9 +24,6 @@ public enum ExportService {
     }
 
     public static func generateCSV(samples: [PowerHistoryPoint]) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
         let header = [
             "timestamp",
             "total_system_w",
@@ -56,7 +56,7 @@ public enum ExportService {
 
         for point in samples {
             let fields: [String] = [
-                csvEscape(formatter.string(from: point.timestamp)),
+                timestampFormat.format(point.timestamp),
                 formatDecimal(point.totalSystemWatts, digits: 3),
                 formatDecimal(point.socPackageWatts, digits: 3),
                 formatDecimal(point.cpuWatts, digits: 3),
@@ -103,7 +103,10 @@ public enum ExportService {
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            try value.encode(timestampFormat.format(date))
+        }
         return try encoder.encode(payload)
     }
 
@@ -117,6 +120,17 @@ public enum ExportService {
             hardwareProfile: hardwareProfile,
             sessionStats: sessionStats
         )
+    }
+
+    /// Read current exports and older files whose ISO 8601 timestamps omit milliseconds.
+    public static func decodeJSON(_ data: Data) throws -> ExportPayload {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            let format = value.contains(".") ? timestampFormat : Date.ISO8601FormatStyle()
+            return try format.parse(value)
+        }
+        return try decoder.decode(ExportPayload.self, from: data)
     }
 
     public static func defaultExportFilename(extension ext: String) -> String {

@@ -202,6 +202,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         qos: .utility
     )
     private var samplingTimer: DispatchSourceTimer?
+    private var timerGeneration: UInt64 = 0
     private var sleepMonitor: SystemPowerSleepMonitor?
 
     private var accumulator: SessionAccumulator
@@ -643,10 +644,15 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     @objc private func handleClearHistory() {
-        accumulator.clear()
-        latestSample = nil
+        clearLocalHistory()
         persistSnapshot()
         AgentSessionBridge.post(AgentIPCNotification.historyDidClear, senderID: senderID)
+    }
+
+    private func clearLocalHistory() {
+        accumulator.clear()
+        latestSample = nil
+        if samplingTimer != nil { startSamplingTimer() }
         updateStatusButton()
         if isMenuOpen {
             refreshMenuContents()
@@ -768,12 +774,14 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
         )
 
         let engine = self.engine
+        let generation = timerGeneration
         timer.setEventHandler { [weak self] in
             autoreleasepool {
                 let sample = engine.sampleSync(detail: .minimal)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.handleMinimalSample(sample)
+                        guard let self, self.timerGeneration == generation else { return }
+                        self.handleMinimalSample(sample)
                     }
                 }
             }
@@ -783,6 +791,8 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func stopSamplingTimer() {
+        // Cancelling a source does not retract a sample already queued on the main thread.
+        timerGeneration &+= 1
         samplingTimer?.cancel()
         samplingTimer = nil
     }
@@ -981,13 +991,7 @@ final class PowerMonitorAgentController: NSObject, NSApplicationDelegate, NSMenu
             ) { [weak self] notification in
                 if (notification.object as? String) == mySender { return }
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.accumulator.clear()
-                    self.latestSample = nil
-                    self.updateStatusButton()
-                    if self.isMenuOpen {
-                        self.refreshMenuContents()
-                    }
+                    self?.clearLocalHistory()
                 }
             }
         )
