@@ -9,6 +9,11 @@ private final class MockTelemetryProvider: PowerTelemetryProviding, @unchecked S
     private var index = 0
     private let profile: HardwareProfile
     private var _requestedDetails: [SamplingDetailLevel] = []
+    private var nextAction: (@MainActor @Sendable () -> Void)?
+
+    func beforeNextSampleReturns(_ action: @escaping @MainActor @Sendable () -> Void) {
+        lock.withLock { nextAction = action }
+    }
 
     var requestedDetails: [SamplingDetailLevel] {
         lock.withLock { _requestedDetails }
@@ -28,13 +33,19 @@ private final class MockTelemetryProvider: PowerTelemetryProviding, @unchecked S
     }
 
     func sample(detail: SamplingDetailLevel) async -> PowerSample {
-        lock.withLock {
+        let action = lock.withLock {
+            defer { nextAction = nil }
+            return nextAction
+        }
+        let sample = lock.withLock {
             _requestedDetails.append(detail)
             guard !samplesToReturn.isEmpty else { return PowerSample() }
             let s = samplesToReturn[min(index, samplesToReturn.count - 1)]
             index += 1
             return s
         }
+        await action?()
+        return sample
     }
 }
 
@@ -218,9 +229,7 @@ final class PowerMonitorStoreTests: XCTestCase {
         XCTAssertTrue(csv.contains("18.400"))
 
         let jsonData = try store.makeJSONData()
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let decoded = try decoder.decode(ExportService.ExportPayload.self, from: jsonData)
+        let decoded = try ExportService.decodeJSON(jsonData)
         XCTAssertEqual(decoded.samples.count, 1)
         XCTAssertEqual(decoded.samples[0].totalSystemWatts, 18.4, accuracy: 0.001)
     }
@@ -325,6 +334,63 @@ final class PowerMonitorStoreTests: XCTestCase {
         store.ingestSample(PowerSample(timestamp: afterSleep.addingTimeInterval(10), totalSystemWatts: 36.0, socPackageWatts: 10.0))
         XCTAssertEqual(store.sessionStats.totalEnergyWh, 0.20, accuracy: 1e-6)
         XCTAssertEqual(store.sessionStats.elapsedSeconds, 20.0, accuracy: 1e-6)
+    }
+
+    func testClearDiscardsInFlightReadingAndAcceptsNextSample() async {
+        let (store, provider) = makeStoreAndProvider(samples: [
+            PowerSample(totalSystemWatts: 120), PowerSample(totalSystemWatts: 18)
+        ])
+        store.highPowerAlertEnabled = true
+        provider.beforeNextSampleReturns { store.clearHistory() }
+        await store.sampleNow()
+        XCTAssertNil(store.currentSample)
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertEqual(store.sessionStats.sampleCount, 0)
+        XCTAssertFalse(store.isHighPowerAlertActive)
+        XCTAssertEqual(store.makeCSVString().split(separator: "\n").count, 1)
+
+        await store.sampleNow()
+        XCTAssertEqual(store.history.map(\.totalSystemWatts), [18])
+        XCTAssertEqual(store.sessionStats.sampleCount, 1)
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 0)
+    }
+
+    func testDiscardReadingsAcrossSleepStopAndPause() async {
+        let (store, provider) = makeStoreAndProvider()
+        provider.beforeNextSampleReturns {
+            store.handleSystemWillSleep()
+            store.handleSystemDidWake()
+        }
+        await store.sampleNow()
+        provider.beforeNextSampleReturns { store.stop() }
+        await store.sampleNow()
+        provider.beforeNextSampleReturns { store.pause() }
+        await store.sampleNow()
+        await store.sampleNow()
+        XCTAssertTrue(store.isPaused)
+        XCTAssertEqual(provider.requestedDetails.count, 3)
+        XCTAssertTrue(store.history.isEmpty)
+    }
+
+    func testRapidPauseResumeRestartsFiveSecondLoopWithoutWaitingForOldTick() async throws {
+        let (store, provider) = makeStoreAndProvider(samples: [
+            PowerSample(totalSystemWatts: 120), PowerSample(totalSystemWatts: 18)
+        ])
+        store.samplingInterval = .fiveSeconds
+        provider.beforeNextSampleReturns {
+            store.pause()
+            store.resume()
+        }
+        store.start()
+        defer { store.stop() }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while store.history.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.history.map(\.totalSystemWatts), [18])
+        XCTAssertEqual(provider.requestedDetails.count, 2)
+        XCTAssertEqual(store.sessionStats.totalEnergyWh, 0)
     }
 
     func testSampleNowAndStartStopLifecycle() async throws {

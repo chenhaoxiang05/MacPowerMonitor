@@ -159,6 +159,36 @@ final class ExportServiceTests: XCTestCase {
         XCTAssertTrue(lines[0].hasPrefix("timestamp,total_system_w,"))
     }
 
+    func testHalfSecondSamplesKeepDistinctMatchingTimestampsInCSVAndJSON() throws {
+        let (profile, stats, _) = makeSampleFixtures()
+        let points = [0.125, 0.625].map {
+            PowerHistoryPoint(timestamp: stats.startTime.addingTimeInterval($0))
+        }
+        let csv = ExportService.generateCSV(samples: points)
+        let csvTimes = csv.split(separator: "\n").dropFirst().map { String($0.prefix { $0 != "," }) }
+        let json = try ExportService.generateJSON(samples: points, hardwareProfile: profile, sessionStats: stats)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let rows = try XCTUnwrap(object["samples"] as? [[String: Any]])
+        let jsonTimes = rows.compactMap { $0["timestamp"] as? String }
+        XCTAssertEqual(jsonTimes, csvTimes)
+        XCTAssertEqual(Set(jsonTimes).count, 2)
+        XCTAssertEqual(try ExportService.decodeJSON(json).samples.map(\.timestamp), points.map(\.timestamp))
+    }
+
+    func testReadsPreviousWholeSecondJSONExports() throws {
+        let (profile, stats, samples) = makeSampleFixtures()
+        let payload = ExportService.ExportPayload(
+            exportedAt: stats.startTime, hardwareProfile: profile,
+            sessionStats: stats, samples: samples.map { $0.toHistoryPoint() }
+        )
+        let legacyEncoder = JSONEncoder()
+        legacyEncoder.dateEncodingStrategy = .iso8601
+        let restored = try ExportService.decodeJSON(legacyEncoder.encode(payload))
+        XCTAssertEqual(restored.exportedAt, payload.exportedAt)
+        XCTAssertEqual(restored.sessionStats.startTime, stats.startTime)
+        XCTAssertEqual(restored.samples, payload.samples)
+    }
+
     func testJSONSerializationRoundTrip() throws {
         let (profile, stats, samples) = makeSampleFixtures()
         let points = samples.map { $0.toHistoryPoint() }
@@ -176,10 +206,8 @@ final class ExportServiceTests: XCTestCase {
             sessionStats: stats
         )
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let decoded = try decoder.decode(ExportService.ExportPayload.self, from: data)
-        let decodedFull = try decoder.decode(ExportService.ExportPayload.self, from: dataFromFull)
+        let decoded = try ExportService.decodeJSON(data)
+        let decodedFull = try ExportService.decodeJSON(dataFromFull)
 
         XCTAssertEqual(decoded.hardwareProfile.chipName, "Apple M6")
         XCTAssertEqual(decoded.hardwareProfile.totalCores, 12)

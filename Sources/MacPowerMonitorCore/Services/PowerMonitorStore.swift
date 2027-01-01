@@ -167,6 +167,9 @@ public final class PowerMonitorStore: ObservableObject {
     private var isApplyingRemoteSync = false
     private var hasCustomMaxIntegrationGap = false
 
+    // A hardware read can finish after a clear, pause, sleep, stop or snapshot restore.
+    private var samplingGeneration: UInt64 = 0
+    private var isSleeping = false
     private nonisolated(unsafe) var samplingTask: Task<Void, Never>?
     private nonisolated(unsafe) var memoryReliefTask: Task<Void, Never>?
     private nonisolated(unsafe) var ipcObserverTokens: [NSObjectProtocol] = []
@@ -310,6 +313,7 @@ public final class PowerMonitorStore: ObservableObject {
             history = accumulator.history
         }
         syncMenuBarModel()
+        restartSamplingLoop()
         return true
     }
 
@@ -409,19 +413,18 @@ public final class PowerMonitorStore: ObservableObject {
     // MARK: - Lifecycle Controls
 
     public func start() {
-        if isRunning && samplingTask != nil {
+        if isRunning {
             if isPaused {
                 resume()
             }
             return
         }
         isRunning = true
-        spawnSamplingLoop()
+        restartSamplingLoop()
     }
 
     public func stop() {
-        samplingTask?.cancel()
-        samplingTask = nil
+        cancelSamplingLoop()
         memoryReliefTask?.cancel()
         memoryReliefTask = nil
         isRunning = false
@@ -442,12 +445,16 @@ public final class PowerMonitorStore: ObservableObject {
     }
 
     public func handleSystemWillSleep() {
+        isSleeping = true
+        cancelSamplingLoop()
         accumulator.markPausedGap()
     }
 
     public func handleSystemDidWake() {
+        isSleeping = false
         accumulator.markPausedGap()
         provider.resetSamplingBaselines()
+        restartSamplingLoop()
     }
 
     public func clearHistory() {
@@ -455,12 +462,15 @@ public final class PowerMonitorStore: ObservableObject {
     }
 
     public func sampleNow() async {
+        guard !isPaused, !isSleeping, !Task.isCancelled else { return }
+        let generation = samplingGeneration
         let detail = activeSamplingDetail
         let provider = self.provider
         let priority: TaskPriority = detail == .minimal ? .utility : .userInitiated
         let sample = await Task.detached(priority: priority) {
             await provider.sample(detail: detail)
         }.value
+        guard generation == samplingGeneration, !Task.isCancelled else { return }
         ingestSample(sample)
     }
 
@@ -569,17 +579,14 @@ public final class PowerMonitorStore: ObservableObject {
     // MARK: - Private Cross-Process Sync
 
     private func setPaused(_ paused: Bool, notifyPeers: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
         if paused {
-            guard !isPaused else { return }
-            isPaused = true
             accumulator.markPausedGap()
-        } else {
-            guard isPaused else { return }
-            isPaused = false
-            if !isRunning {
-                start()
-            }
+        } else if !isRunning {
+            isRunning = true
         }
+        restartSamplingLoop()
         if enableCrossProcessSync && notifyPeers {
             userDefaults.set(isPaused, forKey: PowerMonitorDefaultsKey.isPaused)
             saveSessionSnapshot()
@@ -588,6 +595,7 @@ public final class PowerMonitorStore: ObservableObject {
     }
 
     private func clearHistoryInternal(notifyPeers: Bool) {
+        samplingGeneration &+= 1
         let now = Date()
         accumulator.clear(now: now)
         let emptyStats = accumulator.makeSessionStats(
@@ -708,8 +716,10 @@ public final class PowerMonitorStore: ObservableObject {
 
         let newDetail = activeSamplingDetail
         if isRunning && !isPaused && detailRank(newDetail) > detailRank(previousDetail) {
+            let generation = samplingGeneration
             Task { @MainActor [weak self] in
-                await self?.sampleNow()
+                guard let self, generation == self.samplingGeneration else { return }
+                await self.sampleNow()
             }
         }
     }
@@ -793,29 +803,19 @@ public final class PowerMonitorStore: ObservableObject {
         }
     }
 
-    private func restartSamplingLoop() {
+    private func cancelSamplingLoop() {
+        samplingGeneration &+= 1
         samplingTask?.cancel()
         samplingTask = nil
-        spawnSamplingLoop()
     }
 
-    private func spawnSamplingLoop() {
-        samplingTask?.cancel()
+    private func restartSamplingLoop() {
+        cancelSamplingLoop()
+        guard isRunning, !isPaused, !isSleeping else { return }
         samplingTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                if !self.isPaused {
-                    let detail = self.activeSamplingDetail
-                    let provider = self.provider
-                    let priority: TaskPriority = detail == .minimal ? .utility : .userInitiated
-                    let sample = await Task.detached(priority: priority) {
-                        await provider.sample(detail: detail)
-                    }.value
-                    if Task.isCancelled { break }
-                    if !self.isPaused {
-                        self.ingestSample(sample)
-                    }
-                }
+                await self.sampleNow()
                 let sleepNs = UInt64(max(0.1, self.samplingInterval.seconds) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: sleepNs)
             }
