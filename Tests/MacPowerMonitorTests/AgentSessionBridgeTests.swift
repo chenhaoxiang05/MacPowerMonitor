@@ -37,6 +37,53 @@ final class AgentSessionBridgeTests: XCTestCase {
         super.tearDown()
     }
 
+    func testRollingHistoryPreservesOrderAcrossWrapRestoreAndClear() throws {
+        let bridge = AgentSessionBridge(snapshotURL: tempDir.appendingPathComponent("ring.bin"))
+        let points = (0..<36).map {
+            PowerHistoryPoint(timestamp: Date(timeIntervalSince1970: Double($0)), totalSystemWatts: Double($0))
+        }
+        var session = SessionAccumulator(maxHistoryCount: 13)
+        for (index, point) in points.enumerated() {
+            session.ingest(point: point)
+            XCTAssertEqual(session.history, Array(points.prefix(index + 1).suffix(13)))
+        }
+        let snapshot = session.makeSnapshot(isPaused: false)
+        try bridge.save(snapshot)
+        session.restore(from: try XCTUnwrap(bridge.load()))
+        XCTAssertEqual(session.history, Array(points.suffix(13)))
+        var smaller = SessionAccumulator(maxHistoryCount: 10)
+        smaller.restore(from: snapshot)
+        smaller.ingest(point: PowerHistoryPoint(timestamp: Date(timeIntervalSince1970: 36), totalSystemWatts: 36))
+        XCTAssertEqual(smaller.history.map(\.totalSystemWatts), (27...36).map(Double.init))
+        XCTAssertEqual(smaller.totalSampleCount, 37)
+        XCTAssertEqual(smaller.totalEnergyWh, 18 * 36 / 3600.0, accuracy: 1e-9)
+        XCTAssertEqual(snapshot.history, Array(points.suffix(13)))
+        smaller.clear()
+        smaller.ingest(point: points[0])
+        XCTAssertEqual(smaller.history, [points[0]])
+        XCTAssertEqual(smaller.totalSampleCount, 1)
+    }
+
+    func testResumeThenHandoffBeforeFirstSampleDoesNotChargePausedTime() throws {
+        let bridge = AgentSessionBridge(snapshotURL: tempDir.appendingPathComponent("gap.bin"))
+        let start = Date(timeIntervalSince1970: 100)
+        var agent = SessionAccumulator()
+        agent.ingest(point: PowerHistoryPoint(timestamp: start, totalSystemWatts: 36))
+        agent.markPausedGap()
+        // Resume and open the dashboard before the next timer tick.
+        try bridge.save(agent.makeSnapshot(isPaused: false))
+        var dashboard = SessionAccumulator()
+        let snapshot = try XCTUnwrap(bridge.load())
+        XCTAssertFalse(snapshot.isPaused)
+        dashboard.restore(from: snapshot)
+        dashboard.ingest(point: PowerHistoryPoint(timestamp: start.addingTimeInterval(10), totalSystemWatts: 36))
+        XCTAssertEqual(dashboard.activeElapsedSeconds, 0)
+        XCTAssertEqual(dashboard.totalEnergyWh, 0)
+        dashboard.ingest(point: PowerHistoryPoint(timestamp: start.addingTimeInterval(11), totalSystemWatts: 36))
+        XCTAssertEqual(dashboard.activeElapsedSeconds, 1)
+        XCTAssertEqual(dashboard.totalEnergyWh, 0.01, accuracy: 1e-9)
+    }
+
     func testSnapshotSaveLoadAndWhContinuityAcrossAgentDashboardHandoff() throws {
         let snapshotURL = tempDir.appendingPathComponent("session_snapshot.bin")
         let bridge = AgentSessionBridge(snapshotURL: snapshotURL)

@@ -7,7 +7,11 @@ APP_NAME="MacPowerMonitor"
 HELPER_NAME="MacPowerMonitorDashboard"
 DIST_DIR="$PROJECT_ROOT/dist"
 
-APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+# File providers can attach FinderInfo as soon as a .app appears in a
+# synced checkout. Assemble and verify both signatures outside the checkout.
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+APP_BUNDLE="$STAGE_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -42,7 +46,6 @@ if otool -L "$AGENT_EXEC" | grep -E "SwiftUI\.framework|Charts\.framework|Metal\
 fi
 
 echo "==> Assembling two-process app bundle at $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$HELPER_MACOS_DIR" "$HELPER_RESOURCES_DIR"
 
 # Outer pure-AppKit Menu Bar Resident Agent
@@ -58,8 +61,7 @@ cp "$PROJECT_ROOT/Resources/DashboardInfo.plist" "$HELPER_CONTENTS_DIR/Info.plis
 printf 'APPL????' > "$HELPER_CONTENTS_DIR/PkgInfo"
 
 echo "==> Generating AppIcon.icns..."
-ICON_TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$ICON_TMP_DIR"' EXIT
+ICON_TMP_DIR="$STAGE_DIR"
 ICONSET_DIR="$ICON_TMP_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 
@@ -223,10 +225,32 @@ iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 cp "$RESOURCES_DIR/AppIcon.icns" "$HELPER_RESOURCES_DIR/AppIcon.icns"
 
 echo "==> Ad-hoc signing nested helper first, then outer $APP_BUNDLE..."
-codesign --force --deep --sign - "$HELPER_BUNDLE"
-codesign --force --deep --sign - "$APP_BUNDLE"
+xattr -cr "$APP_BUNDLE"
+codesign --force --sign - "$HELPER_BUNDLE"
+codesign --force --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$HELPER_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
+
+# Swap on the destination volume only after a successful build. The old
+# bundle remains available if the copy or signature check fails.
+mkdir -p "$DIST_DIR"
+INCOMING="$(mktemp -d "$DIST_DIR/.incoming.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR" "$INCOMING"' EXIT
+ditto --norsrc --noextattr "$APP_BUNDLE" "$INCOMING/$APP_NAME.app"
+APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+codesign --verify --deep "$INCOMING/$APP_NAME.app"
+if [[ -e "$APP_BUNDLE" ]]; then
+    swift - "$INCOMING/$APP_NAME.app" "$APP_BUNDLE" <<'SWIFT_EOF'
+import Darwin
+let args = CommandLine.arguments
+if renamex_np(args[1], args[2], UInt32(RENAME_SWAP)) != 0 {
+    perror("Replacing application bundle")
+    exit(1)
+}
+SWIFT_EOF
+else
+    mv "$INCOMING/$APP_NAME.app" "$APP_BUNDLE"
+fi
 
 BINARY_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
 echo "==> Done! Built $APP_BUNDLE ($BINARY_SIZE)"

@@ -4,15 +4,31 @@ import XCTest
 
 final class PowerTelemetryIntegrationTests: XCTestCase {
 
-    func testLiveAppleM6HardwareProfile() {
-        let engine = PowerTelemetryEngine()
-        let profile = engine.readHardwareProfile()
+    // Keep machine-specific sensor and latency checks independent of the
+    // telemetry implementation so a regression cannot silently skip them.
+    private func hostModel() throws -> String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        var size = buffer.count
+        guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else {
+            throw POSIXError(.EIO)
+        }
+        return String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
 
-        XCTAssertTrue(
-            profile.chipName.contains("Apple M6"),
-            "Expected Apple M6 chip name, got: '\(profile.chipName)'"
-        )
-        XCTAssertEqual(profile.totalCores, 12, "Expected 12 total cores on this Apple M6 Mac")
+    private func requireReferenceDesktop() throws {
+        let model = try hostModel()
+        try XCTSkipUnless(model == "Mac18,5", "Requires the Mac18,5 desktop sensor layout, found \(model)")
+    }
+
+    func testLiveHardwareProfile() throws {
+        let profile = PowerTelemetryEngine().readHardwareProfile()
+        XCTAssertEqual(profile.modelIdentifier, try hostModel())
+        XCTAssertFalse(profile.chipName.isEmpty)
+        XCTAssertGreaterThan(profile.totalCores, 0)
+        if profile.modelIdentifier == "Mac18,5" {
+            XCTAssertTrue(profile.chipName.contains("Apple M6"))
+            XCTAssertEqual(profile.totalCores, 12)
+        }
         XCTAssertGreaterThan(profile.totalMemoryGB, 0, "Expected positive system memory")
         XCTAssertFalse(profile.modelIdentifier.isEmpty, "Expected non-empty model identifier")
         XCTAssertFalse(profile.osVersion.isEmpty, "Expected non-empty OS version")
@@ -23,7 +39,23 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
         }
     }
 
+    func testLiveMinimalSamplingAcrossHardware() {
+        let engine = PowerTelemetryEngine()
+        for _ in 0..<2 {
+            let sample = engine.sampleSync(detail: .minimal)
+            for watts in [sample.totalSystemWatts, sample.socPackageWatts, sample.cpuWatts, sample.gpuWatts] {
+                XCTAssertTrue(watts.isFinite)
+                XCTAssertGreaterThanOrEqual(watts, 0)
+            }
+            XCTAssertTrue(sample.topProcesses.isEmpty)
+            XCTAssertTrue(sample.temperatures.isEmpty)
+            XCTAssertTrue(sample.fans.isEmpty)
+            engine.resetSamplingBaselines()
+        }
+    }
+
     func testLivePowerTelemetrySamplingOnAppleM6() async throws {
+        try requireReferenceDesktop()
         let engine = PowerTelemetryEngine()
 
         // Warm-up baseline sample + 3 timed delta samples separated by ~0.6s
@@ -103,6 +135,7 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
     }
 
     func testTieredSamplingMinimalPopoverFullAndLatencyOnAppleM6() async throws {
+        try requireReferenceDesktop()
         let engine = PowerTelemetryEngine()
 
         // 1. Warm up in full mode
@@ -165,6 +198,7 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
     }
 
     func testColdMinimalLazyInitAndAppKitFreeProcessResolution() async throws {
+        try requireReferenceDesktop()
         // Fresh engine that ONLY samples .minimal first (matching pure-AppKit Agent cold start)
         let engine = PowerTelemetryEngine()
         let firstMinimal = await engine.sample(detail: .minimal)
@@ -185,7 +219,8 @@ final class PowerTelemetryIntegrationTests: XCTestCase {
         }
     }
 
-    func testSampleSyncMinimalAndResetSamplingBaselinesOnAppleM6() {
+    func testSampleSyncMinimalAndResetSamplingBaselinesOnAppleM6() throws {
+        try requireReferenceDesktop()
         let engine = PowerTelemetryEngine()
 
         // Synchronous .minimal sampling (zero Swift Concurrency) matching GCD Agent loop
